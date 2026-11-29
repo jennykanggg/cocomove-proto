@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>따라쟁이 또또 · 데모</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { height:100%; overflow:hidden; background:#bfe6ff; color:#1d2b36;
+    font-family: system-ui, -apple-system, "Noto Sans KR", "Apple SD Gothic Neo", sans-serif;
+    touch-action:none; user-select:none; -webkit-user-select:none; }
+  #three { position:fixed; inset:0; width:100vw; height:100vh; display:block; }
+  #mirror { position:fixed; right:18px; bottom:18px; width:24vw; border-radius:22px; overflow:hidden; z-index:5;
+    border:6px solid #fff; box-shadow:0 8px 24px rgba(0,0,0,.25); background:#000; }
+  #mirror canvas { display:block; width:100%; }
+  #mirror .tag { position:absolute; left:10px; top:8px; background:#ffb703; border-radius:12px; padding:2px 12px;
+    font-weight:800; font-size:18px; }
+  #bubble { position:fixed; left:50%; top:3.5vh; transform:translateX(-50%); z-index:6; max-width:70vw;
+    background:#fff; border-radius:28px; padding:16px 30px; font-size:clamp(22px,3.4vw,44px); font-weight:900;
+    box-shadow:0 6px 20px rgba(0,0,0,.15); text-align:center; transition:opacity .3s; }
+  #bubble:empty { opacity:0; }
+  #bubble::after { content:""; position:absolute; left:50%; bottom:-16px; transform:translateX(-50%);
+    border:16px solid transparent; border-top-color:#fff; border-bottom:0; }
+  #prog { position:fixed; left:18px; top:18px; z-index:6; display:flex; gap:8px; }
+  #prog span { font-size:34px; filter:grayscale(1) opacity(.35); transition:all .3s; }
+  #prog span.on { filter:none; transform:scale(1.15); }
+  #hint { position:fixed; left:18px; bottom:18px; z-index:6; background:rgba(255,255,255,.92); border-radius:18px;
+    padding:10px 18px; font-size:18px; font-weight:700; max-width:46vw; display:none; }
+  .topbtns { position:fixed; top:14px; right:14px; display:flex; gap:10px; z-index:20; }
+  .iconbtn { width:54px; height:54px; border-radius:16px; border:none; font-size:24px;
+    background:rgba(255,255,255,.9); box-shadow:0 2px 10px rgba(0,0,0,.2); }
+  #debug { position:fixed; left:12px; bottom:80px; color:#fff; font-size:13px; z-index:20; display:none;
+    background:rgba(0,0,0,.5); padding:4px 8px; border-radius:8px; font-variant-numeric:tabular-nums; }
+  #panel { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(10,40,70,.45); z-index:30; }
+  #panel.hidden { display:none; }
+  .card { background:#fff; border-radius:32px; padding:38px 46px; max-width:680px; width:88vw; text-align:center; box-shadow:0 12px 48px rgba(0,0,0,.3); }
+  .card h1 { font-size:34px; margin-bottom:12px; }
+  .card p { font-size:19px; line-height:1.6; color:#33444f; margin-bottom:10px; }
+  .card .small { font-size:15px; color:#6b7c8a; }
+  .btn { display:inline-block; min-width:190px; padding:17px 28px; margin:12px 8px 0; border:none; border-radius:20px;
+    font-size:22px; font-weight:800; background:#ffb703; color:#1d2b36; box-shadow:0 4px 0 #d99a00; }
+  .btn.secondary { background:#e6edf2; box-shadow:0 4px 0 #c5d1da; }
+  .stats { display:flex; gap:12px; justify-content:center; margin:16px 0 6px; flex-wrap:wrap; }
+  .stat { background:#f2f6f9; border-radius:18px; padding:12px 16px; min-width:118px; }
+  .stat b { display:block; font-size:26px; }
+  .stat span { font-size:13px; color:#6b7c8a; }
+  .big { font-size:64px; display:inline-block; animation:pop .7s cubic-bezier(.2,1.6,.4,1) both; }
+  @keyframes pop { from { transform:scale(0) rotate(-30deg); } to { transform:scale(1); } }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="three"></canvas>
+<div id="mirror"><canvas id="cam"></canvas><div class="tag">나</div></div>
+<div id="bubble"></div>
+<div id="prog"></div>
+<div id="hint"></div>
+<div class="topbtns">
+  <button class="iconbtn" id="btnSkip" title="다음으로 (보호자용)">⏭️</button>
+  <button class="iconbtn" id="btnDebug" title="인식 정보">🐞</button>
+  <button class="iconbtn" id="btnFull" title="전체화면">⛶</button>
+</div>
+<div id="debug"></div>
+<video id="video" playsinline muted style="display:none"></video>
+<div id="panel"><div class="card" id="card"></div></div>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+/* =========================================================
+   설정
+   ========================================================= */
+const WASM_URL  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+// 3D 캐릭터: Quaternius 'RobotExpressive' (CC0, 상업적 이용 가능). 같은 폴더에 올리면 그걸 먼저 씀.
+const ROBOT_URLS = ["./RobotExpressive.glb", "https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/RobotExpressive/RobotExpressive.glb"];
+
+const MIRROR_MS = 20000;     // 1단계: 또또가 아이를 따라 하는 시간
+const HOLD_MS = 350;         // 같은 자세를 이만큼 유지하면 '따라 함'
+const PROMPT1_MS = 6000;     // 다시 보여주기 + 말로 한 번 더
+const PROMPT2_MS = 12000;    // 보호자 도움 요청
+const TRIAL_MAX_MS = 20000;  // 그래도 안 되면 칭찬하고 다음으로
+const WAVE_WAIT_MS = 9000;
+
+const POSES = {
+  up:   { name:"만세",        icon:"🙌", say:"또또처럼 만세~!" },
+  out:  { name:"비행기",      icon:"✈️", say:"팔을 쫙 펴서 비행기~ 슝!" },
+  one:  { name:"한 손 번쩍",  icon:"✋", say:"한 손 번쩍! 저요 저요!" },
+  hips: { name:"허리에 손",   icon:"💪", say:"허리에 손! 씩씩하게!" },
+  clap: { name:"짝짝 박수",   icon:"👏", say:"짝짝짝 박수!" },
+};
+const TRIAL_ORDER = ["up", "clap", "out", "one", "hips"];
+
+/* =========================================================
+   DOM / 공통
+   ========================================================= */
+const $ = id => document.getElementById(id);
+const video = $("video"), cam = $("cam"), cctx = cam.getContext("2d");
+const panel = $("panel"), card = $("card"), bubble = $("bubble"), hint = $("hint");
+const lerp = (a, b, t) => a + (b - a) * t;
+function showPanel(html) { card.innerHTML = html; panel.classList.remove("hidden"); }
+function hidePanel() { panel.classList.add("hidden"); }
+let audioCtx = null;
+function initAudio() { try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {} }
+function tone(freqs, gap = .11, vol = .2, type = "sine", dur = .28) {
+  if (!audioCtx) return;
+  freqs.forEach((f, i) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime + i * gap;
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + .02); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + dur + .05);
+  });
+}
+const giggle = () => tone([880, 1046, 932, 1174, 1046], .07, .12, "triangle", .12);
+const boing = () => { if (!audioCtx) return; const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime;
+  o.frequency.setValueAtTime(220, t); o.frequency.exponentialRampToValueAtTime(660, t + .18); g.gain.setValueAtTime(.2, t); g.gain.exponentialRampToValueAtTime(.0001, t + .3);
+  o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + .32); };
+function speak(text, show = text) {
+  bubble.textContent = show;
+  try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = "ko-KR"; u.rate = .9; u.pitch = 1.35; speechSynthesis.speak(u); } catch (e) {}
+}
+function setHint(t) { hint.textContent = t || ""; hint.style.display = t ? "block" : "none"; }
+
+/* =========================================================
+   3D 장면
+   ========================================================= */
+const renderer = new THREE.WebGLRenderer({ canvas:$("three"), antialias:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
+const scene = new THREE.Scene();
+{ // 하늘 그라데이션
+  const c = document.createElement("canvas"); c.width = 2; c.height = 256; const g = c.getContext("2d");
+  const gr = g.createLinearGradient(0, 0, 0, 256); gr.addColorStop(0, "#7cc8ff"); gr.addColorStop(.6, "#cdeeff"); gr.addColorStop(1, "#fff6e0");
+  g.fillStyle = gr; g.fillRect(0, 0, 2, 256);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; scene.background = tex;
+}
+scene.fog = new THREE.Fog(0xdff3ff, 14, 34);
+const camera3 = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, .1, 100);
+camera3.position.set(0, 2.4, 8.2); camera3.lookAt(0, 1.75, 0);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x9fd28a, 1.6));
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.4); sun.position.set(4, 9, 6); sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024); Object.assign(sun.shadow.camera, { left:-6, right:6, top:6, bottom:-6 }); scene.add(sun);
+
+const toon = c => new THREE.MeshStandardMaterial({ color:c, roughness:.85, metalness:0 });
+// 섬(무대)
+const island = new THREE.Mesh(new THREE.CylinderGeometry(5.2, 4.6, 1.2, 48), toon(0x8fd16a)); island.position.y = -.6; island.receiveShadow = true; scene.add(island);
+const dirt = new THREE.Mesh(new THREE.CylinderGeometry(4.6, 3.2, 1.6, 48), toon(0xc99a6b)); dirt.position.y = -1.9; scene.add(dirt);
+const stageDisc = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 1.6, .08, 40), toon(0xfff2c6)); stageDisc.position.y = .04; stageDisc.receiveShadow = true; scene.add(stageDisc);
+// 나무
+function tree(x, z, s, col) {
+  const g = new THREE.Group();
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(.12 * s, .16 * s, 1 * s, 10), toon(0x9b6b43)); trunk.position.y = .5 * s; trunk.castShadow = true; g.add(trunk);
+  for (const [dy, r] of [[1.25, .7], [1.75, .55], [2.15, .38]]) { const b = new THREE.Mesh(new THREE.SphereGeometry(r * s, 20, 16), toon(col)); b.position.y = dy * s; b.castShadow = true; g.add(b); }
+  g.position.set(x, 0, z); scene.add(g); return g;
+}
+tree(-3.6, -1.6, 1.2, 0x5cbf6a); tree(3.5, -2.0, 1.0, 0x6fcf7a); tree(-2.6, -3.4, .9, 0x4fae5c); tree(2.4, -3.6, 1.3, 0x5cbf6a);
+// 꽃
+const flowerCols = [0xff7fa8, 0xffd23f, 0xffffff, 0xb59cff, 0xff9f43];
+const flowers = [];
+for (let i = 0; i < 26; i++) {
+  const a = Math.random() * Math.PI * 2, r = 2 + Math.random() * 2.8;
+  const f = new THREE.Mesh(new THREE.SphereGeometry(.09 + Math.random() * .05, 10, 8), toon(flowerCols[i % 5]));
+  f.position.set(Math.cos(a) * r, .1, Math.sin(a) * r * .8); scene.add(f); flowers.push(f);
+}
+// 구름
+const clouds = [];
+for (let i = 0; i < 5; i++) {
+  const g = new THREE.Group();
+  for (let k = 0; k < 4; k++) { const s = new THREE.Mesh(new THREE.SphereGeometry(.5 + Math.random() * .35, 16, 12), new THREE.MeshStandardMaterial({ color:0xffffff, roughness:1 })); s.position.set(k * .55 - .8, Math.random() * .25, Math.random() * .3); g.add(s); }
+  g.position.set(-10 + i * 5, 5.5 + Math.random() * 1.8, -9 - Math.random() * 4); scene.add(g); clouds.push(g);
+}
+// 반짝이 파티클
+const confetti = [];
+const confGeo = new THREE.PlaneGeometry(.12, .07);
+function burst3D(n = 40, y = 2.4) {
+  for (let i = 0; i < n; i++) {
+    const m = new THREE.Mesh(confGeo, new THREE.MeshBasicMaterial({ color:new THREE.Color().setHSL(Math.random(), .85, .6), side:THREE.DoubleSide }));
+    m.position.set((Math.random() - .5) * .6, y, (Math.random() - .5) * .6);
+    m.userData = { v:new THREE.Vector3((Math.random() - .5) * .14, .08 + Math.random() * .1, (Math.random() - .3) * .1), life:1.8 + Math.random(), spin:new THREE.Vector3(Math.random(), Math.random(), Math.random()).multiplyScalar(.3) };
+    scene.add(m); confetti.push(m);
+  }
+}
+function updateConfetti(dt) {
+  for (let i = confetti.length - 1; i >= 0; i--) {
+    const m = confetti[i], u = m.userData; u.life -= dt;
+    u.v.y -= .18 * dt; m.position.addScaledVector(u.v, dt * 60 * .5); m.rotation.x += u.spin.x; m.rotation.y += u.spin.y;
+    if (u.life <= 0 || m.position.y < -.5) { scene.remove(m); m.material.dispose(); confetti.splice(i, 1); }
+  }
+}
+
+/* ---------- 캐릭터 또또 ---------- */
+let robot = null, mixer = null, actions = {}, current = null, bones = {}, headMesh = null;
+const armTarget = { L:{ u:new THREE.Vector3(), l:new THREE.Vector3() }, R:{ u:new THREE.Vector3(), l:new THREE.Vector3() } };
+let armWeight = 0, armWeightGoal = 0, emoteUntil = 0, clapPhase = false;
+const V = (x, y, z) => new THREE.Vector3(x, y, z).normalize();
+const ROBOT_POSES = {   // L = 화면 오른쪽 팔 (또또가 화면을 보고 있으니 거울처럼 보임)
+  down: { uL:V(.25, -1, .1), lL:V(.1, -1, .25) },
+  up:   { uL:V(.75, 1, .05), lL:V(.45, 1, .05) },
+  out:  { uL:V(1, .05, 0),   lL:V(1, .08, 0) },
+  hips: { uL:V(1, -.75, .05), lL:V(-.9, -.35, .3) },
+  clap: { uL:V(.3, -.5, 1),  lL:V(-.6, .1, 1) },
+};
+const mirrorX = v => new THREE.Vector3(-v.x, v.y, v.z);
+function setRobotPose(name) {
+  robotPoseName = name;
+  if (name === "one") { // 화면 오른쪽(L)만 번쩍
+    armTarget.L.u.copy(ROBOT_POSES.up.uL).setX(.2).normalize(); armTarget.L.l.copy(V(.05, 1, .05));
+    armTarget.R.u.copy(mirrorX(ROBOT_POSES.down.uL)); armTarget.R.l.copy(mirrorX(ROBOT_POSES.down.lL));
+  } else {
+    const p = ROBOT_POSES[name] || ROBOT_POSES.down;
+    armTarget.L.u.copy(p.uL); armTarget.L.l.copy(p.lL); armTarget.R.u.copy(mirrorX(p.uL)); armTarget.R.l.copy(mirrorX(p.lL));
+  }
+}
+let robotPoseName = "down";
+async function loadRobot() {
+  const loader = new GLTFLoader(); let gltf = null, err = null;
+  for (const u of ROBOT_URLS) { try { gltf = await loader.loadAsync(u); break; } catch (e) { err = e; } }
+  if (!gltf) throw err || new Error("캐릭터를 불러오지 못했어요");
+  robot = gltf.scene;
+  const box = new THREE.Box3().setFromObject(robot), s = 3.1 / (box.max.y - box.min.y);
+  robot.scale.setScalar(s); robot.position.y = -box.min.y * s + .06;
+  robot.traverse(o => { if (o.isMesh) { o.castShadow = true; if (o.morphTargetDictionary && o.morphTargetDictionary.Surprised !== undefined) headMesh = o; } if (o.isBone) bones[o.name] = o; });
+  scene.add(robot);
+  mixer = new THREE.AnimationMixer(robot);
+  for (const clip of gltf.animations) {
+    const a = mixer.clipAction(clip);
+    if (!["Idle", "Walking", "Running", "Dance"].includes(clip.name)) { a.clampWhenFinished = true; a.loop = THREE.LoopOnce; }
+    actions[clip.name] = a;
+  }
+  current = actions.Idle; current.play();
+  mixer.addEventListener("finished", () => fadeTo("Idle", .3));
+  setRobotPose("down");
+}
+function fadeTo(name, d = .25) {
+  const next = actions[name]; if (!next || next === current) return;
+  next.reset().setEffectiveWeight(1).fadeIn(d).play(); current && current.fadeOut(d); current = next;
+}
+function emote(name, ms = 1600) { // 기쁨 표현: 팔 제어를 잠깐 풀고 애니메이션
+  armWeightGoal = 0; emoteUntil = performance.now() + ms; fadeTo(name, .2);
+  if (name === "Dance") setTimeout(() => { if (current === actions.Dance) fadeTo("Idle", .4); }, ms);
+}
+function face(name, v) { if (headMesh) { const i = headMesh.morphTargetDictionary[name]; if (i !== undefined) headMesh.morphTargetInfluences[i] = v; } }
+const _bp = new THREE.Vector3(), _cp = new THREE.Vector3(), _q = new THREE.Quaternion(), _bw = new THREE.Quaternion(), _pw = new THREE.Quaternion(), _goal = new THREE.Quaternion();
+function aim(bone, child, dir, w) {
+  robot.updateMatrixWorld(true);
+  _bp.setFromMatrixPosition(bone.matrixWorld); _cp.setFromMatrixPosition(child.matrixWorld);
+  const cur = _cp.sub(_bp).normalize();
+  _q.setFromUnitVectors(cur, dir);
+  bone.getWorldQuaternion(_bw); bone.parent.getWorldQuaternion(_pw);
+  _goal.copy(_pw.invert()).multiply(_q.multiply(_bw));
+  bone.quaternion.slerp(_goal, w);
+}
+function applyArms(now) {
+  if (!robot || armWeight < .01) return;
+  let lL = armTarget.L.l, lR = armTarget.R.l;
+  if (robotPoseName === "clap") { // 손뼉 치는 움직임
+    const k = (Math.sin(now / 110) + 1) / 2;
+    lL = V(lerp(-.65, -.1, k), .1, 1); lR = mirrorX(lL);
+    const ph = k > .9; if (ph && !clapPhase && demoClapSound) tone([1400], 0, .06, "square", .04); clapPhase = ph;
+  }
+  for (const [side, l] of [["L", lL], ["R", lR]]) {
+    aim(bones["UpperArm" + side], bones["LowerArm" + side], armTarget[side].u, armWeight);
+    aim(bones["LowerArm" + side], bones["Palm2" + side], l, armWeight);
+  }
+}
+let demoClapSound = false;
+function resize3() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera3.aspect = innerWidth / innerHeight;
+  camera3.fov = camera3.aspect < 1.3 ? 46 : 38; // 세로가 긴 화면이면 넓게
+  camera3.updateProjectionMatrix();
+}
+addEventListener("resize", resize3); resize3();
+
+/* =========================================================
+   아이 인식
+   ========================================================= */
+let landmarker = null, delegateUsed = "", poses = [], childIdx = -1, childRef = null, lostAt = 0;
+let fps = 0, inferMs = 0, frames = 0, fpsT = performance.now(), lastVideoTime = -1;
+const vis = p => p && (p.visibility ?? 1) > .5;
+const px = (lm, i) => [(1 - lm[i].x) * cam.width, lm[i].y * cam.height]; // 거울 화면 픽셀
+function torso(lm) {
+  if (!vis(lm[11]) || !vis(lm[12])) return null;
+  const a = px(lm, 11), b = px(lm, 12);
+  return { cx:(a[0] + b[0]) / 2, cy:(a[1] + b[1]) / 2, sw:Math.max(10, Math.hypot(a[0] - b[0], a[1] - b[1])) };
+}
+function pickChild() {
+  const now = performance.now();
+  const ts = poses.map(torso);
+  if (childRef) {
+    let best = -1, bd = Infinity;
+    ts.forEach((t, i) => { if (!t) return; const d = Math.hypot(t.cx - childRef.cx, t.cy - childRef.cy) / childRef.sw; if (d < bd) { bd = d; best = i; } });
+    if (best >= 0 && bd < 1.4) { const t = ts[best]; childIdx = best; lostAt = 0; childRef = { cx:lerp(childRef.cx, t.cx, .5), cy:lerp(childRef.cy, t.cy, .5), sw:lerp(childRef.sw, t.sw, .2) }; return; }
+    childIdx = -1; if (!lostAt) lostAt = now; if (now - lostAt > 2000) childRef = null; return;
+  }
+  // 자동 선택: 어깨가 가장 좁은 사람 = 아이 (보호자는 화면을 눌러 바꿀 수 있음)
+  let best = -1, sw = Infinity;
+  ts.forEach((t, i) => { if (t && t.sw < sw) { sw = t.sw; best = i; } });
+  childIdx = best; if (best >= 0) childRef = { ...ts[best] };
+}
+$("mirror").addEventListener("pointerdown", e => { // 거울 화면에서 아이를 눌러 직접 지정
+  const r = cam.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * cam.width, y = (e.clientY - r.top) / r.height * cam.height;
+  let best = -1, bd = Infinity;
+  poses.forEach((lm, i) => { const t = torso(lm); if (!t) return; const d = Math.hypot(t.cx - x, t.cy - y); if (d < bd) { bd = d; best = i; } });
+  if (best >= 0) { childRef = { ...torso(poses[best]) }; childIdx = best; tone([784, 988]); }
+});
+
+/* 아이 자세 판별 (어깨너비 기준이라 키·거리와 무관) */
+let childPose = null, childPoseSince = 0, facingFrames = 0, seenFrames = 0;
+let waveHist = [];
+function classify(lm) {
+  const t = torso(lm); if (!t || !vis(lm[15]) || !vis(lm[16])) return null;
+  const wl = px(lm, 15), wr = px(lm, 16), nose = vis(lm[0]) ? px(lm, 0) : [t.cx, t.cy - t.sw * .9];
+  const sl = px(lm, 11), sr = px(lm, 12), sw = t.sw;
+  const hipY = vis(lm[23]) && vis(lm[24]) ? (px(lm, 23)[1] + px(lm, 24)[1]) / 2 : t.cy + sw * 1.6;
+  const above = w => w[1] < nose[1] - sw * .45;
+  const onHip = (w, e) => Math.abs(w[1] - hipY) < sw * .55 && e && Math.abs(e[0] - t.cx) > Math.abs(w[0] - t.cx) + sw * .1;
+  const el = vis(lm[13]) ? px(lm, 13) : null, er = vis(lm[14]) ? px(lm, 14) : null;
+  const outSide = (w, s) => Math.abs(w[1] - s[1]) < sw * .7 && Math.abs(w[0] - t.cx) > sw * 1.25;
+  const belowShoulder = w => w[1] > t.cy + sw * .2;
+  const handsGap = Math.hypot(wl[0] - wr[0], wl[1] - wr[1]);
+  if (above(wl) && above(wr)) return "up";
+  if ((above(wl) && belowShoulder(wr)) || (above(wr) && belowShoulder(wl))) return "one";
+  if (outSide(wl, sl) && outSide(wr, sr)) return "out";
+  if (onHip(wl, el) && onHip(wr, er)) return "hips";
+  if (handsGap < sw * .6 && wl[1] > nose[1] && wl[1] < hipY - sw * .2) return "clap";
+  return null;
+}
+function detectWave(lm, now) { // 손이 어깨 위에서 좌우로 흔들리면 인사
+  const t = torso(lm); if (!t) return false;
+  for (const i of [15, 16]) if (vis(lm[i])) { const w = px(lm, i); if (w[1] < t.cy) waveHist.push([now, w[0] / t.sw]); }
+  waveHist = waveHist.filter(h => now - h[0] < 1500);
+  if (waveHist.length < 8) return false;
+  let turns = 0, dir = 0;
+  for (let i = 1; i < waveHist.length; i++) { const d = waveHist[i][1] - waveHist[i - 1][1]; if (Math.abs(d) < .04) continue; const s = Math.sign(d); if (dir && s !== dir) turns++; dir = s; }
+  const xs = waveHist.map(h => h[1]), span = Math.max(...xs) - Math.min(...xs);
+  return turns >= 2 && span > .35;
+}
+function processPoses(now) {
+  pickChild();
+  const lm = childIdx >= 0 ? poses[childIdx] : null;
+  const p = lm ? classify(lm) : null;
+  if (p !== childPose) { childPose = p; childPoseSince = now; }
+  if (lm && game.state === "play") {
+    seenFrames++;
+    if (vis(lm[0]) && vis(lm[2]) && vis(lm[5])) { const n = lm[0].x, a = lm[2].x, b = lm[5].x; if (n > Math.min(a, b) - .01 && n < Math.max(a, b) + .01) facingFrames++; }
+  }
+  game.onFrame(lm, now);
+}
+const heldPose = now => childPose && now - childPoseSince >= HOLD_MS ? childPose : null;
+
+/* 1단계용: 아이 팔 → 또또 팔 (거울처럼) */
+function mirrorChildArms(lm) {
+  for (const [side, s, e, w] of [["L", 11, 13, 15], ["R", 12, 14, 16]]) {
+    if (!vis(lm[s]) || !vis(lm[e])) continue;
+    const S = px(lm, s), E = px(lm, e), Wr = vis(lm[w]) ? px(lm, w) : null;
+    const up = V(E[0] - S[0], -(E[1] - S[1]), Math.hypot(E[0] - S[0], E[1] - S[1]) * .25);
+    armTarget[side].u.lerp(up, .5).normalize();
+    if (Wr) { const lo = V(Wr[0] - E[0], -(Wr[1] - E[1]), Math.hypot(Wr[0] - E[0], Wr[1] - E[1]) * .3); armTarget[side].l.lerp(lo, .5).normalize(); }
+  }
+}
+
+/* =========================================================
+   게임 흐름
+   ========================================================= */
+const game = {
+  state:"idle", phase:"", tStart:0, sessionId:"", sessionStart:0, records:[], trialIdx:0, trialPose:"", promptLevel:0,
+  greeted:false, goodbye:false, mirrorPoses:new Set(), lastMirrorPose:null, busy:false,
+  start() {
+    this.records = []; this.trialIdx = 0; this.greeted = this.goodbye = false; this.mirrorPoses = new Set();
+    facingFrames = seenFrames = 0;
+    this.sessionId = new Date().toISOString().replace(/[:.]/g, "-"); this.sessionStart = Date.now();
+    this.state = "play"; renderProg(); this.greet();
+  },
+  greet() {
+    this.phase = "greet"; this.tStart = performance.now(); waveHist = [];
+    armWeightGoal = 0; fadeTo("Wave", .2); speak("안녕! 나는 또또야. 나한테도 손 흔들어 줄래?", "안녕! 나는 또또야 👋");
+    setHint("보호자님: 아이와 함께 또또에게 손을 흔들어 주세요");
+  },
+  mirror() {
+    this.phase = "mirror"; this.tStart = performance.now(); armWeightGoal = 1; fadeTo("Idle");
+    speak("이번엔 또또가 너를 따라 할게! 마음대로 움직여 봐!", "움직여 봐! 또또가 따라 할게 🤖");
+    setHint("보호자님: 아이가 팔을 움직이면 또또가 똑같이 따라 해요");
+  },
+  trial() {
+    if (this.trialIdx >= TRIAL_ORDER.length) return this.bye();
+    this.phase = "trial"; this.trialPose = TRIAL_ORDER[this.trialIdx]; this.tStart = performance.now(); this.promptLevel = 0;
+    fadeTo("Idle"); armWeightGoal = 1; setRobotPose(this.trialPose); demoClapSound = this.trialPose === "clap";
+    const P = POSES[this.trialPose]; speak(P.say, `${P.icon} ${P.name}!`); setHint(""); renderProg();
+  },
+  bye() {
+    this.phase = "bye"; this.tStart = performance.now(); waveHist = []; demoClapSound = false;
+    armWeightGoal = 0; fadeTo("Wave", .2); speak("오늘 정말 재밌었어! 안녕~ 또 만나!", "또 만나! 👋");
+    setHint("보호자님: 아이와 함께 '안녕' 손을 흔들어 주세요");
+  },
+  onFrame(lm, now) {
+    if (this.state !== "play" || this.busy) return;
+    const el = now - this.tStart;
+    if (this.phase === "greet" || this.phase === "bye") {
+      if (el > 2500 && current !== actions.Wave && el % 4000 < 40) fadeTo("Wave", .2);
+      const waved = lm && detectWave(lm, now);
+      if (waved || el > WAVE_WAIT_MS) {
+        const isGreet = this.phase === "greet";
+        if (isGreet) this.greeted = waved; else this.goodbye = waved;
+        this.records.push(this.rec(isGreet ? "greeting" : "goodbye", "wave", waved ? "success" : "no_response", el, 0));
+        if (waved) { giggle(); emote("Yes", 1400); speak(isGreet ? "반가워!" : "안녕! 또 놀자!"); burst3D(30); }
+        this.busy = true; setTimeout(() => { this.busy = false; isGreet ? this.mirror() : this.finish(); }, waved ? 1800 : 600);
+      }
+    } else if (this.phase === "mirror") {
+      if (lm && now > emoteUntil) { mirrorChildArms(lm); armWeightGoal = 1; }
+      const hp = heldPose(now);
+      if (hp && hp !== this.lastMirrorPose) { // 아이가 큰 동작을 하면 또또가 신나게 반응
+        this.lastMirrorPose = hp; this.mirrorPoses.add(hp); giggle(); face("Surprised", 1); setTimeout(() => face("Surprised", 0), 700);
+        bubble.textContent = `${POSES[hp].icon} 와, ${POSES[hp].name}!`;
+      }
+      if (!hp) this.lastMirrorPose = null;
+      if (el > MIRROR_MS) {
+        this.records.push(this.rec("child_leads", "free", this.mirrorPoses.size ? "engaged" : "low_engagement", el, 0, [...this.mirrorPoses].join("|")));
+        this.busy = true; emote("Dance", 1800); speak("우와, 재밌다! 이번엔 네가 또또를 따라 해 볼래?", "이번엔 또또를 따라 해 봐!"); burst3D(30);
+        setTimeout(() => { this.busy = false; this.trial(); }, 3200);
+      }
+    } else if (this.phase === "trial") {
+      const P = POSES[this.trialPose], hp = heldPose(now);
+      if (hp === this.trialPose) return this.trialDone("success", el);
+      if (this.promptLevel === 0 && el > PROMPT1_MS) { this.promptLevel = 1; boing(); speak("또또를 봐! " + P.say, `${P.icon} ${P.name}! 또또처럼~`); }
+      if (this.promptLevel === 1 && el > PROMPT2_MS) { this.promptLevel = 2; speak("엄마 아빠랑 같이 해 볼까?", `${P.icon} 엄마 아빠랑 같이!`); setHint(`보호자님: 아이 팔을 살짝 도와 '${P.name}' 자세를 같이 해 주세요`); }
+      if (el > TRIAL_MAX_MS) return this.trialDone("no_response", el);
+    }
+  },
+  trialDone(result, el) {
+    this.records.push(this.rec("imitation", this.trialPose, result, el, this.promptLevel));
+    this.busy = true; demoClapSound = false; setHint("");
+    if (result === "success") {
+      tone([659, 880, 1046], .1, .22); burst3D(50);
+      const praise = ["와! 똑같다!", "최고야!", "따라쟁이 대장!", "멋져!", "짝짝짝! 잘했어!"][this.trialIdx % 5];
+      speak(praise, `⭐ ${praise}`); emote(["Jump", "ThumbsUp", "Dance", "Yes", "Jump"][this.trialIdx % 5], 1700);
+    } else { speak("괜찮아! 다음 거 해 보자!", "괜찮아! 다음 거 해 보자 😊"); setRobotPose("down"); }
+    this.trialIdx++; renderProg(result);
+    setTimeout(() => { this.busy = false; this.trial(); }, result === "success" ? 2300 : 1400);
+  },
+  rec(phase, target, result, ms, prompt, extra = "") {
+    return { session_id:this.sessionId, phase, target, result, latency_ms:Math.round(ms), prompt_level:prompt,
+      prompt_desc:["none", "repeat_model_verbal", "caregiver_help"][prompt] || "", extra, timestamp:new Date().toISOString() };
+  },
+  skip() {
+    if (this.state !== "play" || this.busy) return;
+    if (this.phase === "trial") this.trialDone("skipped", performance.now() - this.tStart);
+    else if (this.phase === "mirror") this.tStart = -1e9;
+    else this.tStart = -1e9 + 0; // 인사 단계: 대기 시간 끝으로
+  },
+  finish() {
+    this.state = "done"; setHint(""); bubble.textContent = ""; emote("Dance", 3000); burst3D(80);
+    tone([523, 659, 784, 1046], .15, .22);
+    const im = this.records.filter(r => r.phase === "imitation");
+    const ok = im.filter(r => r.result === "success").length, solo = im.filter(r => r.result === "success" && r.prompt_level === 0).length;
+    const attend = seenFrames ? Math.round(facingFrames / seenFrames * 100) : 0;
+    const mins = ((Date.now() - this.sessionStart) / 60000).toFixed(1);
+    this.records.push({ session_id:this.sessionId, phase:"summary", target:"", result:`imitation ${ok}/${im.length}`, latency_ms:"", prompt_level:"",
+      prompt_desc:"", extra:`solo=${solo};greet=${this.greeted};bye=${this.goodbye};facing_pct=${attend};mirror_poses=${this.mirrorPoses.size};minutes=${mins}`, timestamp:new Date().toISOString() });
+    let st = 0; try { st = (+localStorage.getItem("ddoddo_stickers") || 0) + 1; localStorage.setItem("ddoddo_stickers", st); } catch (e) {}
+    setTimeout(() => {
+      showPanel(`<div class="big">🤖💛</div><h1>또또랑 재밌게 놀았어요!</h1>
+        <p>스티커를 받았어요! 모은 스티커 <b>${st}개</b></p>
+        <div class="stats">
+          <div class="stat"><b>${ok}/${im.length}</b><span>따라 한 동작</span></div>
+          <div class="stat"><b>${solo}</b><span>도움 없이 따라 함</span></div>
+          <div class="stat"><b>${(this.greeted ? 1 : 0) + (this.goodbye ? 1 : 0)}/2</b><span>인사 주고받기</span></div>
+          <div class="stat"><b>${attend}%</b><span>또또를 바라본 시간</span></div>
+        </div>
+        <button class="btn" id="again">또 놀기</button>
+        <button class="btn secondary" id="csv">기록 내려받기</button>`);
+      $("again").onclick = () => { hidePanel(); this.start(); };
+      $("csv").onclick = () => downloadCSV(this.records);
+    }, 3200);
+  }
+};
+function renderProg(lastResult) {
+  $("prog").innerHTML = TRIAL_ORDER.map((k, i) => `<span class="${i < game.trialIdx ? "on" : ""}">${POSES[k].icon}</span>`).join("");
+}
+function downloadCSV(rows) {
+  if (!rows.length) return;
+  const cols = Object.keys(rows[0]), esc = v => `"${String(v).replace(/"/g, '""')}"`;
+  const csv = "﻿" + [cols.join(","), ...rows.map(r => cols.map(c => esc(r[c] ?? "")).join(","))].join("\n");
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type:"text/csv;charset=utf-8" }));
+  a.download = `ddoddo_${rows[0].session_id}.csv`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* =========================================================
+   거울 화면 그리기
+   ========================================================= */
+const BONES2 = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24]];
+function drawMirror() {
+  if (!cam.width) return;
+  cctx.save(); cctx.translate(cam.width, 0); cctx.scale(-1, 1); cctx.drawImage(video, 0, 0, cam.width, cam.height); cctx.restore();
+  const k = cam.width / 640;
+  poses.forEach((lm, i) => {
+    cctx.strokeStyle = i === childIdx ? "#00e5a0" : "rgba(220,220,220,.6)"; cctx.lineWidth = (i === childIdx ? 5 : 3) * k; cctx.lineCap = "round";
+    for (const [a, b] of BONES2) { if (!vis(lm[a]) || !vis(lm[b])) continue; const A = px(lm, a), B = px(lm, b); cctx.beginPath(); cctx.moveTo(...A); cctx.lineTo(...B); cctx.stroke(); }
+  });
+}
+
+/* =========================================================
+   메인 루프
+   ========================================================= */
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(.05, clock.getDelta()), now = performance.now();
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const t0 = performance.now();
+    try { poses = landmarker.detectForVideo(video, now).landmarks || []; } catch (e) { poses = []; }
+    inferMs = lerp(inferMs, performance.now() - t0, .1); frames++;
+    processPoses(now);
+  }
+  if (now - fpsT > 1000) { fps = frames * 1000 / (now - fpsT); frames = 0; fpsT = now; }
+  if (now > emoteUntil && game.state === "play" && (game.phase === "trial" || game.phase === "mirror")) armWeightGoal = 1;
+  armWeight = lerp(armWeight, armWeightGoal, .15);
+  if (mixer) { mixer.update(dt); applyArms(now); }
+  if (robot) { robot.rotation.y = Math.sin(now / 1800) * .06; }
+  clouds.forEach((c, i) => { c.position.x += dt * (.15 + i * .03); if (c.position.x > 14) c.position.x = -14; });
+  flowers.forEach((f, i) => f.scale.setScalar(1 + Math.sin(now / 500 + i) * .08));
+  updateConfetti(dt);
+  renderer.render(scene, camera3);
+  drawMirror();
+  if (debugOn) $("debug").textContent = `인식 ${fps.toFixed(0)}fps · ${inferMs.toFixed(0)}ms · ${delegateUsed} · 사람 ${poses.length} · 아이 ${childIdx >= 0 ? "O" : "—"} · 자세 ${childPose || "—"} · 단계 ${game.phase}`;
+}
+
+/* =========================================================
+   시작
+   ========================================================= */
+let debugOn = false;
+$("btnDebug").onclick = () => { debugOn = !debugOn; $("debug").style.display = debugOn ? "block" : "none"; };
+$("btnSkip").onclick = () => game.skip();
+$("btnFull").onclick = () => { try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch (e) {} };
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio:false, video:{ facingMode:"user", width:{ ideal:1280 }, height:{ ideal:720 } } });
+  video.srcObject = stream; await video.play();
+  await new Promise(r => (video.videoWidth ? r() : video.addEventListener("loadedmetadata", r, { once:true })));
+  cam.width = 640; cam.height = Math.round(640 * video.videoHeight / video.videoWidth);
+}
+async function loadModel() {
+  const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+  const opts = d => ({ baseOptions:{ modelAssetPath:MODEL_URL, delegate:d }, runningMode:"VIDEO", numPoses:2,
+    minPoseDetectionConfidence:.5, minPosePresenceConfidence:.5, minTrackingConfidence:.5 });
+  try { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("GPU")); delegateUsed = "GPU"; }
+  catch (e) { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("CPU")); delegateUsed = "CPU"; }
+}
+renderProg();
+requestAnimationFrame(loop);
+loadRobot().catch(e => console.warn(e));
+showPanel(`<div class="big">🤖</div><h1>따라쟁이 또또</h1>
+  <p>태블릿을 가로로 세우고, 아이가 <b>1.5~2m</b> 앞에 서서<br>상반신과 두 팔이 보이게 해 주세요. 보호자도 옆에 함께 있어도 돼요.</p>
+  <p class="small">아이는 자동으로 찾아요. 잘못 잡히면 오른쪽 아래 '나' 화면에서 아이를 눌러 주세요.<br>
+  카메라 영상은 이 기기 안에서만 처리되고 저장·전송되지 않아요. ⏭️ 보호자용 넘기기</p>
+  <button class="btn" id="boot">시작하기</button>`);
+$("boot").onclick = async () => {
+  initAudio(); try { await document.documentElement.requestFullscreen(); } catch (e) {}
+  try { await navigator.wakeLock?.request("screen"); } catch (e) {}
+  showPanel(`<h1>준비 중…</h1><p>카메라와 동작 인식, 또또를 불러오고 있어요.<br>처음에는 10~20초 걸릴 수 있어요.</p>`);
+  try { await startCamera(); await loadModel(); if (!robot) await loadRobot(); }
+  catch (e) {
+    showPanel(`<h1>문제가 생겼어요</h1><p>${String(e.message || e)}</p><p class="small">카메라 권한과 인터넷 연결을 확인해 주세요.</p><button class="btn" onclick="location.reload()">다시 시도</button>`);
+    return;
+  }
+  hidePanel(); game.start();
+};
+window.__dbg = { game, setRobotPose, emote, burst3D, get robot() { return robot; }, setArmGoal:v => { armWeightGoal = v; }, speak };
+</script>
+</body>
+</html>
