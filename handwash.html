@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>CoCoMove 시제품 · 손씻기</title>
+<style>
+  :root { --ink:#1d2b36; --accent:#ffb703; --muted:#6b7c8a; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { height:100%; overflow:hidden; background:#cfeaf7; color:var(--ink);
+    font-family: system-ui, -apple-system, "Noto Sans KR", "Apple SD Gothic Neo", sans-serif;
+    touch-action:none; user-select:none; -webkit-user-select:none; }
+  #stage { position:fixed; inset:0; width:100vw; height:100vh; display:block; }
+  #camBox { position:fixed; background:#000; border-radius:16px; overflow:hidden;
+    box-shadow:0 6px 24px rgba(0,0,0,.3); z-index:5; }
+  #camBox.big { border-radius:0; box-shadow:none; }
+  #cam { display:block; width:100%; height:100%; }
+  .topbtns { position:fixed; top:14px; right:14px; display:flex; gap:10px; z-index:20; }
+  .iconbtn { width:56px; height:56px; border-radius:16px; border:none; font-size:26px;
+    background:rgba(255,255,255,.92); box-shadow:0 2px 10px rgba(0,0,0,.2); }
+  #debug { position:fixed; left:12px; bottom:10px; color:#30566e; font-size:13px; z-index:20;
+    font-variant-numeric:tabular-nums; background:rgba(255,255,255,.6); padding:4px 8px; border-radius:8px; }
+  #panel { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    background:rgba(6,25,40,.45); z-index:30; }
+  #panel.hidden { display:none; }
+  .card { background:#fff; border-radius:28px; padding:40px 48px; max-width:660px; width:88vw;
+    text-align:center; box-shadow:0 10px 40px rgba(0,0,0,.3); }
+  .card h1 { font-size:34px; margin-bottom:14px; }
+  .card p { font-size:20px; line-height:1.6; color:#33444f; margin-bottom:12px; }
+  .card .small { font-size:15px; color:var(--muted); }
+  .btn { display:inline-block; min-width:200px; padding:18px 30px; margin:10px 8px 0; border:none;
+    border-radius:18px; font-size:22px; font-weight:700; background:var(--accent); color:#1d2b36; }
+  .btn.secondary { background:#e6edf2; }
+  .stats { display:flex; gap:14px; justify-content:center; margin:18px 0 8px; flex-wrap:wrap; }
+  .stat { background:#f2f6f9; border-radius:16px; padding:14px 18px; min-width:120px; }
+  .stat b { display:block; font-size:28px; }
+  .stat span { font-size:14px; color:var(--muted); }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="camBox"><canvas id="cam"></canvas></div>
+<video id="video" playsinline muted style="display:none"></video>
+<div class="topbtns">
+  <button class="iconbtn" id="btnSkip" title="다음 단계로 (보호자용)">⏭️</button>
+  <button class="iconbtn" id="btnCam" title="카메라 크게/작게">📷</button>
+  <button class="iconbtn" id="btnFull" title="전체화면">⛶</button>
+</div>
+<div id="debug"></div>
+<div id="panel"><div class="card" id="card"></div></div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+/* ===================== 설정 ===================== */
+const WASM_URL  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+
+// 손 커서는 '카메라 화면 위치'가 아니라 '아이 어깨 기준 상대 위치'로 움직여요.
+// → 아이 키·거리와 상관없이, 팔을 옆으로 뻗으면 화면 끝에 닿아요.
+const REACH_X = 2.2;          // 어깨너비의 몇 배를 뻗으면 화면 끝인지
+const REACH_Y = 2.2;
+const CENTER_Y = 0.45;        // 어깨 높이가 화면 세로 어디에 오는지
+const DWELL_MS = 800;         // 물건 위에 손을 이만큼 대고 있으면 '잡기'
+const SCRUB_CLOSE = 1.1;      // 두 손 사이 거리 < 어깨너비 × 이 값이면 '손 모음'
+const SCRUB_ENERGY = 0.035;   // 두 손 상대 움직임이 이보다 크면 '문지르는 중'
+const STEP_TIMEOUT_MS = 30000;
+const SMOOTH = 0.45;          // 커서 부드럽게 (0~1, 클수록 빠르게 따라감)
+
+const STEPS = [
+  { key:"tap_on",  kind:"reach", target:"faucet", say:"수도꼭지를 틀어요. 손을 위로 뻗어 보세요!", label:"수도꼭지를 틀어요" },
+  { key:"wet",     kind:"scrub", zone:"water", secs:2, say:"물에 손을 적셔요", label:"물에 손을 적셔요" },
+  { key:"soap",    kind:"reach", target:"soap",   say:"비누를 잡아요!", label:"비누를 잡아요" },
+  { key:"lather",  kind:"scrub", secs:5, say:"보글보글 거품을 내요. 손을 싹싹 문질러요!", label:"싹싹 문질러요" },
+  { key:"rinse",   kind:"scrub", zone:"water", secs:3, say:"물로 거품을 씻어요", label:"물로 씻어요" },
+  { key:"towel",   kind:"reach", target:"towel",  say:"수건을 잡아요!", label:"수건을 잡아요" },
+  { key:"dry",     kind:"scrub", secs:3, say:"수건으로 손을 닦아요", label:"손을 닦아요" },
+];
+
+/* ===================== DOM / 상태 ===================== */
+const $ = id => document.getElementById(id);
+const stage = $("stage"), sctx = stage.getContext("2d");
+const cam = $("cam"), cctx = cam.getContext("2d");
+const camBox = $("camBox"), video = $("video"), panel = $("panel"), card = $("card");
+
+let landmarker = null, delegateUsed = "", camBig = false;
+let poses = [], childIdx = -1, childRef = null, childLostAt = 0;
+let hands = { L:null, R:null };      // 화면 좌표(px)
+let handsRaw = { L:null, R:null };
+let scrubEnergy = 0, handDist = 99, prevRel = null, isScrubbing = false;
+let fps = 0, inferMs = 0, frameCount = 0, fpsT = performance.now(), lastVideoTime = -1;
+let audioCtx = null, regHold = 0;
+
+/* ===================== 공통 ===================== */
+function layout() {
+  const dpr = window.devicePixelRatio || 1;
+  stage.width = innerWidth * dpr; stage.height = innerHeight * dpr;
+  sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const ar = cam.width && cam.height ? cam.width / cam.height : 16 / 9;
+  let w, h, l, t;
+  if (camBig) { const s = Math.min(innerWidth / ar, innerHeight); h = s; w = s * ar; l = (innerWidth - w) / 2; t = (innerHeight - h) / 2; }
+  else { w = innerWidth * 0.22; h = w / ar; l = innerWidth - w - 16; t = innerHeight - h - 16; }
+  Object.assign(camBox.style, { width: w + "px", height: h + "px", left: l + "px", top: t + "px" });
+  camBox.classList.toggle("big", camBig);
+}
+addEventListener("resize", layout);
+function showPanel(html) { card.innerHTML = html; panel.classList.remove("hidden"); }
+function hidePanel() { panel.classList.add("hidden"); }
+function initAudio() { try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {} }
+function tone(freqs, gap = 0.13, vol = 0.22) {
+  if (!audioCtx) return;
+  freqs.forEach((f, i) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime + i * gap;
+    o.type = "sine"; o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+    o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + 0.35);
+  });
+}
+function say(text) {
+  try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = "ko-KR"; u.rate = 0.9; u.pitch = 1.1; speechSynthesis.speak(u); } catch (e) {}
+}
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio:false, video:{ facingMode:"user", width:{ ideal:1280 }, height:{ ideal:720 } } });
+  video.srcObject = stream; await video.play();
+  await new Promise(r => (video.videoWidth ? r() : video.addEventListener("loadedmetadata", r, { once:true })));
+  cam.width = video.videoWidth; cam.height = video.videoHeight; layout();
+}
+async function loadModel() {
+  const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+  const opts = d => ({ baseOptions:{ modelAssetPath:MODEL_URL, delegate:d }, runningMode:"VIDEO", numPoses:2,
+    minPoseDetectionConfidence:0.5, minPosePresenceConfidence:0.5, minTrackingConfidence:0.5 });
+  try { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("GPU")); delegateUsed = "GPU"; }
+  catch (e) { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("CPU")); delegateUsed = "CPU"; }
+}
+
+/* ===================== 사람 · 손 ===================== */
+const vis = p => p && (p.visibility ?? 1) > 0.5;
+const P = (lm, i) => [(1 - lm[i].x) * cam.width, lm[i].y * cam.height]; // 거울 화면 픽셀
+function torso(lm) {
+  if (!vis(lm[11]) || !vis(lm[12])) return null;
+  const a = P(lm, 11), b = P(lm, 12);
+  const sw = Math.hypot(a[0] - b[0], a[1] - b[1]);
+  return { cx:(a[0] + b[0]) / 2, cy:(a[1] + b[1]) / 2, sw };
+}
+function handPoint(lm, side) { // 손목과 검지 끝의 중간 = 손바닥 근처
+  const [w, i] = side === "L" ? [15, 19] : [16, 20];
+  if (vis(lm[w]) && vis(lm[i])) { const a = P(lm, w), b = P(lm, i); return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; }
+  if (vis(lm[w])) return P(lm, w);
+  return null;
+}
+function handsUp(lm) { // 두 손이 머리(코) 위
+  return vis(lm[0]) && vis(lm[15]) && vis(lm[16]) && lm[15].y < lm[0].y && lm[16].y < lm[0].y;
+}
+function pickChild() {
+  const now = performance.now();
+  if (childRef) { // 이전 위치와 가장 가까운 사람을 계속 추적
+    let best = -1, bd = Infinity;
+    poses.forEach((lm, i) => { const t = torso(lm); if (!t) return; const d = Math.hypot(t.cx - childRef.cx, t.cy - childRef.cy) / childRef.sw; if (d < bd) { bd = d; best = i; } });
+    if (best >= 0 && bd < 1.5) { childIdx = best; const t = torso(poses[best]); childRef = { cx:childRef.cx * 0.5 + t.cx * 0.5, cy:childRef.cy * 0.5 + t.cy * 0.5, sw:childRef.sw * 0.8 + t.sw * 0.2 }; childLostAt = 0; return; }
+    childIdx = -1; if (!childLostAt) childLostAt = now;
+    if (now - childLostAt > 2500) childRef = null;   // 2.5초 이상 놓치면 다시 등록
+    return;
+  }
+  // 등록: 두 손을 머리 위로 1초 올린 사람
+  childIdx = -1;
+  // 게임 도중 놓쳤고 화면에 한 사람만 있으면 바로 다시 붙잡기
+  if (game.state !== "register" && poses.length === 1 && torso(poses[0])) { childRef = torso(poses[0]); childIdx = 0; childLostAt = 0; return; }
+  const up = poses.findIndex(handsUp);
+  if (up >= 0) {
+    regHold += 1;
+    if (regHold > 20) { const t = torso(poses[up]); if (t) { childRef = t; childIdx = up; regHold = 0; childLostAt = 0;
+      if (game.state === "register") game.onRegistered(); else { tone([659, 784]); say("다시 찾았어요!"); } } }
+  } else regHold = Math.max(0, regHold - 2);
+}
+function processPoses() {
+  pickChild();
+  const W = innerWidth, Hh = innerHeight;
+  if (childIdx < 0) { hands.L = hands.R = null; handsRaw.L = handsRaw.R = null; prevRel = null; scrubEnergy *= 0.8; isScrubbing = false; return; }
+  const lm = poses[childIdx], t = torso(lm);
+  for (const side of ["L", "R"]) {
+    const h = handPoint(lm, side);
+    handsRaw[side] = h;
+    if (!h || !t) { hands[side] = null; continue; }
+    const rx = (h[0] - t.cx) / t.sw, ry = (h[1] - t.cy) / t.sw;
+    const sx = W / 2 + rx / REACH_X * (W / 2), sy = Hh * CENTER_Y + ry / REACH_Y * (Hh / 2);
+    hands[side] = hands[side] ? [hands[side][0] * (1 - SMOOTH) + sx * SMOOTH, hands[side][1] * (1 - SMOOTH) + sy * SMOOTH] : [sx, sy];
+  }
+  // 문지르기: 두 손이 가깝고 + 서로에 대해 계속 움직임
+  if (handsRaw.L && handsRaw.R && t) {
+    const rel = [(handsRaw.L[0] - handsRaw.R[0]) / t.sw, (handsRaw.L[1] - handsRaw.R[1]) / t.sw];
+    handDist = Math.hypot(rel[0], rel[1]);
+    const e = prevRel ? Math.hypot(rel[0] - prevRel[0], rel[1] - prevRel[1]) : 0;
+    scrubEnergy = scrubEnergy * 0.8 + e * 0.2; prevRel = rel;
+  } else { handDist = 99; prevRel = null; scrubEnergy *= 0.8; }
+  isScrubbing = handDist < SCRUB_CLOSE && scrubEnergy > SCRUB_ENERGY;
+  if (game.state === "play") {
+    for (const side of ["L", "R"]) if (hands[side] && game.prevHands[side])
+      game.travel += Math.hypot(hands[side][0] - game.prevHands[side][0], hands[side][1] - game.prevHands[side][1]) / Math.min(W, Hh);
+    game.prevHands = { L: hands.L && [...hands.L], R: hands.R && [...hands.R] };
+  }
+}
+
+/* ===================== 장면 배치 ===================== */
+function sceneGeom() {
+  const W = innerWidth, Hh = innerHeight, u = Math.min(W, Hh);
+  return {
+    W, Hh, u,
+    faucet: { x:W / 2, y:Hh * 0.24, r:u * 0.11 },
+    water:  { x:W / 2, y:Hh * 0.52, r:u * 0.2 },
+    soap:   { x:W * 0.12, y:Hh * 0.5, r:u * 0.11 },
+    towel:  { x:W * 0.88, y:Hh * 0.45, r:u * 0.12 },
+    sink:   { x:W / 2, y:Hh * 0.78, w:W * 0.5, h:Hh * 0.22 },
+  };
+}
+
+/* ===================== 게임 ===================== */
+const game = {
+  state:"idle", step:0, tStart:0, dwell:0, scrubMs:0, travel:0, prevHands:{}, records:[], tapOn:false,
+  bubbles:[], holding:null, fx:0, sessionId:"", lastT:0,
+  waitRegister() {
+    this.state = "register"; childRef = null; regHold = 0;
+    say("두 손을 머리 위로 번쩍 들어 볼까요?");
+  },
+  onRegistered() {
+    if (this.state !== "register") return;
+    tone([523, 659, 784]); say("안녕! 이제 손을 씻어 봐요");
+    this.records = []; this.step = -1; this.tapOn = false; this.bubbles = []; this.holding = null;
+    this.sessionId = new Date().toISOString().replace(/[:.]/g, "-"); this.sessionStart = Date.now();
+    this.state = "wait"; setTimeout(() => this.next(), 1800);
+  },
+  next() {
+    this.step++;
+    if (this.step >= STEPS.length) return this.finish();
+    const s = STEPS[this.step];
+    this.tStart = performance.now(); this.dwell = 0; this.scrubMs = 0; this.travel = 0; this.prevHands = {};
+    this.state = "play"; say(s.say);
+  },
+  complete(result) {
+    const s = STEPS[this.step];
+    this.records.push({ session_id:this.sessionId, step:this.step + 1, step_key:s.key, result,
+      duration_ms:Math.round(performance.now() - this.tStart), scrub_ms:Math.round(this.scrubMs),
+      hand_travel:this.travel.toFixed(2), timestamp:new Date().toISOString() });
+    if (s.key === "tap_on") this.tapOn = true;
+    if (s.key === "soap") this.holding = "soap";
+    if (s.key === "lather") this.holding = null;
+    if (s.key === "towel") this.holding = "towel";
+    if (s.key === "dry") { this.holding = null; this.tapOn = false; }
+    if (result === "success") { tone([659, 880]); this.fx = performance.now(); }
+    this.state = "wait"; setTimeout(() => this.next(), result === "success" ? 1200 : 600);
+  },
+  update(now) {
+    const dt = this.lastT ? Math.min(100, now - this.lastT) : 16; this.lastT = now;
+    // 거품 애니메이션
+    this.bubbles.forEach(b => { b.y -= b.v * dt / 16; b.life -= dt; });
+    this.bubbles = this.bubbles.filter(b => b.life > 0);
+    if (this.state !== "play") return;
+    const s = STEPS[this.step], g = sceneGeom();
+    if (s.kind === "reach") {
+      const z = g[s.target];
+      const inZone = ["L", "R"].some(k => hands[k] && Math.hypot(hands[k][0] - z.x, hands[k][1] - z.y) < z.r * 1.15);
+      this.dwell = inZone ? this.dwell + dt : Math.max(0, this.dwell - dt * 2);
+      if (this.dwell >= DWELL_MS) return this.complete("success");
+    } else {
+      let ok = isScrubbing;
+      if (s.zone) { const z = g[s.zone]; const c = handsMid(); ok = ok && c && Math.hypot(c[0] - z.x, c[1] - z.y) < z.r * 1.4; }
+      if (ok) {
+        this.scrubMs += dt;
+        const c = handsMid();
+        if (c && Math.random() < 0.5) this.bubbles.push({ x:c[0] + (Math.random() - .5) * 120, y:c[1] + (Math.random() - .5) * 60, r:8 + Math.random() * 18, v:0.6 + Math.random(), life:1500,
+          col: s.key === "lather" ? "255,255,255" : s.key === "dry" ? "255,210,140" : "120,190,255" });
+        if (this.scrubMs >= s.secs * 1000) return this.complete("success");
+      }
+    }
+    if (now - this.tStart > STEP_TIMEOUT_MS) { say("괜찮아요, 엄마 아빠랑 같이 해 봐요"); this.complete("timeout"); }
+  },
+  skip() { if (this.state === "play") this.complete("skipped"); },
+  finish() {
+    this.state = "done";
+    const ok = this.records.filter(r => r.result === "success").length;
+    const mins = ((Date.now() - this.sessionStart) / 60000).toFixed(1);
+    const scrub = (this.records.reduce((a, r) => a + r.scrub_ms, 0) / 1000).toFixed(0);
+    say("손이 깨끗해졌어요! 정말 잘했어요!");
+    showPanel(`<h1>✨ 손이 깨끗해졌어요!</h1>
+      <div class="stats">
+        <div class="stat"><b>${ok}/${STEPS.length}</b><span>혼자 해낸 단계</span></div>
+        <div class="stat"><b>${scrub}초</b><span>문지른 시간</span></div>
+        <div class="stat"><b>${mins}분</b><span>활동 시간</span></div>
+      </div>
+      <button class="btn" id="again">다시 하기</button>
+      <button class="btn secondary" id="csv">기록 내려받기 (CSV)</button>`);
+    $("again").onclick = () => { hidePanel(); this.waitRegister(); };
+    $("csv").onclick = () => downloadCSV(this.records);
+  }
+};
+function handsMid() { return hands.L && hands.R ? [(hands.L[0] + hands.R[0]) / 2, (hands.L[1] + hands.R[1]) / 2] : (hands.L || hands.R); }
+function downloadCSV(rows) {
+  if (!rows.length) return;
+  const cols = Object.keys(rows[0]), esc = v => `"${String(v).replace(/"/g, '""')}"`;
+  const csv = "﻿" + [cols.join(","), ...rows.map(r => cols.map(c => esc(r[c])).join(","))].join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type:"text/csv;charset=utf-8" }));
+  a.download = `cocomove_handwash_${rows[0].session_id}.csv`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* ===================== 그리기 ===================== */
+function rr(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
+function drawStage(now) {
+  const g = sceneGeom(), { W, Hh, u } = g;
+  // 욕실 벽 타일
+  sctx.fillStyle = "#e3f4fb"; sctx.fillRect(0, 0, W, Hh);
+  sctx.strokeStyle = "rgba(120,170,200,.18)"; sctx.lineWidth = 2;
+  for (let x = 0; x < W; x += u * 0.12) { sctx.beginPath(); sctx.moveTo(x, 0); sctx.lineTo(x, Hh); sctx.stroke(); }
+  for (let y = 0; y < Hh; y += u * 0.12) { sctx.beginPath(); sctx.moveTo(0, y); sctx.lineTo(W, y); sctx.stroke(); }
+  const s = game.state === "play" ? STEPS[game.step] : null;
+  const target = s && s.kind === "reach" ? s.target : null;
+  const glow = (z, on) => { if (!on) return; const p = 0.5 + 0.5 * Math.sin(now / 380); sctx.beginPath(); sctx.arc(z.x, z.y, z.r * (1.15 + 0.08 * p), 0, Math.PI * 2); sctx.fillStyle = `rgba(255,214,90,${0.35 + 0.35 * p})`; sctx.fill(); };
+
+  // 세면대
+  const sk = g.sink;
+  rr(sctx, sk.x - sk.w / 2, sk.y - sk.h / 2, sk.w, sk.h, sk.h * 0.45); sctx.fillStyle = "#ffffff"; sctx.fill();
+  sctx.lineWidth = 6; sctx.strokeStyle = "#b9d3e2"; sctx.stroke();
+  sctx.beginPath(); sctx.ellipse(sk.x, sk.y - sk.h * 0.08, sk.w * 0.38, sk.h * 0.28, 0, 0, Math.PI * 2); sctx.fillStyle = "#d7ecf6"; sctx.fill();
+  // 수도꼭지
+  const f = g.faucet;
+  glow(f, target === "faucet");
+  rr(sctx, f.x - u * 0.03, f.y - u * 0.02, u * 0.06, sk.y - sk.h / 2 - f.y + u * 0.02, u * 0.02); sctx.fillStyle = "#9fb4c2"; sctx.fill();
+  rr(sctx, f.x - u * 0.03, f.y + u * 0.03, u * 0.13, u * 0.05, u * 0.02); sctx.fill();
+  sctx.beginPath(); sctx.arc(f.x, f.y, u * 0.055, 0, Math.PI * 2); sctx.fillStyle = game.tapOn ? "#4fa3e0" : "#e5484d"; sctx.fill();
+  // 물줄기
+  if (game.tapOn) {
+    const wx = f.x + u * 0.08, top = f.y + u * 0.08, bot = sk.y - sk.h * 0.1;
+    sctx.fillStyle = "rgba(90,170,235,.55)";
+    rr(sctx, wx - u * 0.025, top, u * 0.05, bot - top, u * 0.02); sctx.fill();
+    sctx.strokeStyle = "rgba(255,255,255,.6)"; sctx.lineWidth = 3;
+    for (let i = 0; i < 4; i++) { const yy = top + ((now / 4 + i * 40) % (bot - top)); sctx.beginPath(); sctx.moveTo(wx - 6, yy); sctx.lineTo(wx - 6, yy + 18); sctx.stroke(); }
+  }
+  // 물 영역 표시 (물 단계일 때)
+  if (s && s.zone === "water") { const z = g.water; sctx.beginPath(); sctx.arc(z.x, z.y, z.r, 0, Math.PI * 2); sctx.fillStyle = "rgba(90,170,235,.15)"; sctx.fill(); sctx.setLineDash([12, 10]); sctx.strokeStyle = "rgba(60,140,210,.6)"; sctx.lineWidth = 4; sctx.stroke(); sctx.setLineDash([]); }
+  // 비누
+  const so = g.soap;
+  if (game.holding !== "soap" && !(game.step > 2 && game.step < 4)) {
+    glow(so, target === "soap");
+    sctx.beginPath(); sctx.ellipse(so.x, so.y + so.r * .35, so.r * .95, so.r * .3, 0, 0, Math.PI * 2); sctx.fillStyle = "#cfe0ea"; sctx.fill();
+    rr(sctx, so.x - so.r * .7, so.y - so.r * .35, so.r * 1.4, so.r * .7, so.r * .3); sctx.fillStyle = "#ff9ec4"; sctx.fill();
+    sctx.fillStyle = "#fff"; sctx.font = `800 ${so.r * .32}px system-ui`; sctx.textAlign = "center"; sctx.textBaseline = "middle"; sctx.fillText("비누", so.x, so.y);
+  }
+  // 수건
+  const tw = g.towel;
+  if (game.holding !== "towel") {
+    glow(tw, target === "towel");
+    sctx.fillStyle = "#c08a5a"; sctx.fillRect(tw.x - tw.r * .9, tw.y - tw.r * .95, tw.r * 1.8, tw.r * .12);
+    rr(sctx, tw.x - tw.r * .7, tw.y - tw.r * .85, tw.r * 1.4, tw.r * 1.7, tw.r * .15); sctx.fillStyle = "#7cc6a4"; sctx.fill();
+    sctx.fillStyle = "rgba(255,255,255,.5)"; sctx.fillRect(tw.x - tw.r * .7, tw.y + tw.r * .45, tw.r * 1.4, tw.r * .12);
+  }
+  // 잡기 진행 고리
+  if (target && game.dwell > 0) {
+    const z = g[target]; sctx.beginPath(); sctx.arc(z.x, z.y, z.r * 1.2, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, game.dwell / DWELL_MS));
+    sctx.strokeStyle = "#ffb703"; sctx.lineWidth = 12; sctx.lineCap = "round"; sctx.stroke(); sctx.lineCap = "butt";
+  }
+  // 거품
+  game.bubbles.forEach(b => { sctx.beginPath(); sctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); sctx.fillStyle = `rgba(${b.col},${Math.min(.85, b.life / 1500)})`; sctx.fill(); sctx.strokeStyle = "rgba(150,190,220,.5)"; sctx.lineWidth = 2; sctx.stroke(); });
+  // 손 커서
+  for (const side of ["L", "R"]) {
+    const h = hands[side]; if (!h) continue;
+    sctx.beginPath(); sctx.arc(h[0], h[1], u * 0.055, 0, Math.PI * 2);
+    sctx.fillStyle = game.holding === "towel" ? "rgba(124,198,164,.95)" : isScrubbing ? "rgba(255,240,180,.95)" : "rgba(255,255,255,.95)"; sctx.fill();
+    sctx.lineWidth = 5; sctx.strokeStyle = "#ff7a59"; sctx.stroke();
+    sctx.font = `${u * 0.06}px system-ui`; sctx.textAlign = "center"; sctx.textBaseline = "middle";
+    sctx.fillText(game.holding === "soap" ? "🧼" : "🖐️", h[0], h[1]);
+  }
+  // 문지르기 진행 막대
+  if (s && s.kind === "scrub") {
+    const bw = W * 0.4, bx = W / 2 - bw / 2, by = Hh * 0.17, p = Math.min(1, game.scrubMs / (s.secs * 1000));
+    rr(sctx, bx, by, bw, 26, 13); sctx.fillStyle = "rgba(255,255,255,.85)"; sctx.fill();
+    rr(sctx, bx, by, Math.max(26, bw * p), 26, 13); sctx.fillStyle = "#5cc8a0"; sctx.fill();
+  }
+  // 성공 반짝
+  if (game.fx && now - game.fx < 900) {
+    const k = (now - game.fx) / 900; sctx.fillStyle = `rgba(255,200,40,${1 - k})`; sctx.font = `${u * 0.07}px system-ui`;
+    for (let i = 0; i < 10; i++) { const a = i * Math.PI / 5, d = 40 + k * 200; sctx.fillText("✨", W / 2 + Math.cos(a) * d, Hh * .5 + Math.sin(a) * d); }
+  }
+  // 안내 문구
+  let msg = "";
+  if (!childRef && game.state !== "done" && game.state !== "idle") msg = "🙌 두 손을 머리 위로 번쩍!";
+  else if (s) msg = s.label;
+  else if (game.state === "wait" && game.step >= 0) msg = "잘했어요!";
+  if (msg) {
+    const fs = Math.min(58, W / 18);
+    sctx.font = `800 ${fs}px system-ui, "Noto Sans KR", sans-serif`; sctx.textAlign = "center"; sctx.textBaseline = "middle";
+    const tw2 = sctx.measureText(msg).width;
+    rr(sctx, W / 2 - tw2 / 2 - 30, Hh * .08 - fs * .8, tw2 + 60, fs * 1.6, 28); sctx.fillStyle = "rgba(255,255,255,.95)"; sctx.fill();
+    sctx.fillStyle = "#1d2b36"; sctx.fillText(msg, W / 2, Hh * .08);
+  }
+  // 단계 점
+  if (game.state === "play" || (game.state === "wait" && game.step >= 0)) {
+    for (let i = 0; i < STEPS.length; i++) {
+      sctx.beginPath(); sctx.arc(W / 2 + (i - (STEPS.length - 1) / 2) * 30, Hh * .17 - 22, 9, 0, Math.PI * 2);
+      sctx.fillStyle = i < game.step || (i === game.step && game.state === "wait") ? "#ffb703" : "rgba(120,150,170,.4)"; sctx.fill();
+    }
+  }
+  // 등록 진행
+  if (!childRef && regHold > 0) {
+    sctx.beginPath(); sctx.arc(W / 2, Hh * .5, u * .12, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, regHold / 20));
+    sctx.strokeStyle = "#ffb703"; sctx.lineWidth = 16; sctx.lineCap = "round"; sctx.stroke(); sctx.lineCap = "butt";
+  }
+}
+const BONES = [[11,12],[11,23],[12,24],[23,24],[11,13],[13,15],[12,14],[14,16],[15,19],[16,20],[23,25],[24,26],[25,27],[26,28]];
+function drawCam() {
+  if (!cam.width) return;
+  cctx.save(); cctx.translate(cam.width, 0); cctx.scale(-1, 1); cctx.drawImage(video, 0, 0, cam.width, cam.height); cctx.restore();
+  const k = cam.width / 1280;
+  poses.forEach((lm, i) => {
+    cctx.strokeStyle = i === childIdx ? "#00e5a0" : "rgba(200,200,200,.7)"; cctx.lineWidth = 4 * k;
+    for (const [a, b] of BONES) { if (!vis(lm[a]) || !vis(lm[b])) continue; const A = P(lm, a), B = P(lm, b); cctx.beginPath(); cctx.moveTo(...A); cctx.lineTo(...B); cctx.stroke(); }
+    if (i === childIdx) for (const s of ["L", "R"]) { const h = handPoint(lm, s); if (h) { cctx.beginPath(); cctx.arc(h[0], h[1], 12 * k, 0, Math.PI * 2); cctx.fillStyle = "#ff7a59"; cctx.fill(); } }
+  });
+}
+
+/* ===================== 루프 ===================== */
+function loop() {
+  requestAnimationFrame(loop);
+  const now = performance.now();
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const t0 = performance.now();
+    try { poses = landmarker.detectForVideo(video, now).landmarks || []; } catch (e) { poses = []; }
+    inferMs = inferMs * 0.9 + (performance.now() - t0) * 0.1;
+    processPoses(); frameCount++;
+  }
+  if (now - fpsT > 1000) { fps = frameCount * 1000 / (now - fpsT); frameCount = 0; fpsT = now; }
+  game.update(now);
+  drawStage(now); drawCam();
+  $("debug").textContent = landmarker
+    ? `인식 ${fps.toFixed(0)} fps · ${inferMs.toFixed(0)} ms · ${delegateUsed} · 사람 ${poses.length}명 · 아동 ${childIdx >= 0 ? "인식" : "—"} · 손거리 ${handDist < 50 ? handDist.toFixed(2) : "—"} · 문지름 ${scrubEnergy.toFixed(3)}${isScrubbing ? " ✔" : ""}`
+    : "";
+}
+
+/* ===================== 버튼 / 시작 ===================== */
+$("btnSkip").onclick = () => game.skip();
+$("btnCam").onclick = () => { camBig = !camBig; layout(); };
+$("btnFull").onclick = () => { try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch (e) {} };
+showPanel(`<h1>🧼 손씻기</h1>
+  <p>태블릿을 가로로 세우고, 아이가 <b>1.5~2m</b> 앞에 서서<br>상반신과 두 팔이 다 보이게 해 주세요.</p>
+  <p class="small">카메라 영상은 이 기기 안에서만 처리되고 저장·전송되지 않아요.<br>⏭️ 버튼: 아이가 어려워할 때 보호자가 다음 단계로 넘기기</p>
+  <button class="btn" id="boot">시작하기</button>`);
+$("boot").onclick = async () => {
+  initAudio(); try { await document.documentElement.requestFullscreen(); } catch (e) {}
+  try { await navigator.wakeLock?.request("screen"); } catch (e) {}
+  showPanel(`<h1>준비 중…</h1><p>카메라와 동작 인식 모델을 불러오고 있어요.<br>처음에는 10~20초 걸릴 수 있어요.</p>`);
+  try { await startCamera(); await loadModel(); }
+  catch (e) {
+    showPanel(`<h1>문제가 생겼어요</h1><p>${String(e.message || e)}</p><p class="small">카메라 권한과 인터넷 연결을 확인해 주세요.</p><button class="btn" onclick="location.reload()">다시 시도</button>`);
+    return;
+  }
+  hidePanel(); game.waitRegister();
+};
+layout(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
