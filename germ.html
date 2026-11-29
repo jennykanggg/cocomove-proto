@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>CoCoMove 데모 · 세균 괴물 물리치기</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { height:100%; overflow:hidden; background:#10202c; color:#1d2b36;
+    font-family: system-ui, -apple-system, "Noto Sans KR", "Apple SD Gothic Neo", sans-serif;
+    touch-action:none; user-select:none; -webkit-user-select:none; }
+  #stage { position:fixed; inset:0; width:100vw; height:100vh; display:block; }
+  .topbtns { position:fixed; top:14px; right:14px; display:flex; gap:10px; z-index:20; }
+  .iconbtn { width:54px; height:54px; border-radius:16px; border:none; font-size:24px;
+    background:rgba(255,255,255,.88); box-shadow:0 2px 10px rgba(0,0,0,.25); }
+  #debug { position:fixed; left:12px; bottom:10px; color:#fff; font-size:13px; z-index:20; display:none;
+    font-variant-numeric:tabular-nums; background:rgba(0,0,0,.45); padding:4px 8px; border-radius:8px; }
+  #panel { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    background:rgba(10,30,50,.55); z-index:30; }
+  #panel.hidden { display:none; }
+  .card { background:#fff; border-radius:32px; padding:40px 48px; max-width:680px; width:88vw;
+    text-align:center; box-shadow:0 12px 48px rgba(0,0,0,.35); }
+  .card h1 { font-size:36px; margin-bottom:12px; }
+  .card p { font-size:20px; line-height:1.6; color:#33444f; margin-bottom:10px; }
+  .card .small { font-size:15px; color:#6b7c8a; }
+  .btn { display:inline-block; min-width:200px; padding:18px 30px; margin:12px 8px 0; border:none;
+    border-radius:20px; font-size:22px; font-weight:800; background:#ffb703; color:#1d2b36; box-shadow:0 4px 0 #d99a00; }
+  .btn.secondary { background:#e6edf2; box-shadow:0 4px 0 #c5d1da; }
+  .stats { display:flex; gap:14px; justify-content:center; margin:16px 0 6px; flex-wrap:wrap; }
+  .stat { background:#f2f6f9; border-radius:18px; padding:14px 18px; min-width:120px; }
+  .stat b { display:block; font-size:28px; }
+  .stat span { font-size:14px; color:#6b7c8a; }
+  .sticker { font-size:64px; display:inline-block; animation:pop .7s cubic-bezier(.2,1.6,.4,1) both; }
+  @keyframes pop { from { transform:scale(0) rotate(-30deg); } to { transform:scale(1) rotate(0); } }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<video id="video" playsinline muted style="display:none"></video>
+<div class="topbtns">
+  <button class="iconbtn" id="btnSkip" title="다음 단계로 (보호자용)">⏭️</button>
+  <button class="iconbtn" id="btnSound" title="물소리 켜기/끄기">🔊</button>
+  <button class="iconbtn" id="btnDebug" title="인식 정보">🐞</button>
+  <button class="iconbtn" id="btnFull" title="전체화면">⛶</button>
+</div>
+<div id="debug"></div>
+<div id="panel"><div class="card" id="card"></div></div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+/* =========================================================
+   설정
+   ========================================================= */
+const WASM_URL  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+const DWELL_MS = 700;          // 물건에 손을 대고 있으면 '잡기'
+const SCRUB_CLOSE = 1.15;      // 두 손 거리 < 어깨너비 × 이 값
+const SCRUB_ENERGY = 0.03;     // 두 손 상대 움직임 크기
+const POP_EVERY_MS = 650;      // 문지르는 동안 이 간격마다 괴물 한 마리씩 퇴치
+const STEP_TIMEOUT_MS = 30000;
+const GERM_COUNT = 6;
+
+const STEPS = [
+  { key:"intro",  icon:"👾", kind:"auto",  ms:4200, line:"앗! 손에 세균 괴물이 붙었어! 우리 같이 물리치자!" },
+  { key:"tap",    icon:"🚰", kind:"reach", target:"faucet", line:"먼저 수도꼭지를 틀어 볼까? 손을 위로 쭉!" },
+  { key:"wet",    icon:"💧", kind:"water", ms:1500, line:"물에 손을 적셔요. 손을 물줄기 아래로!" },
+  { key:"soap",   icon:"🧼", kind:"reach", target:"soap",   line:"비누를 잡아요!" },
+  { key:"scrub",  icon:"🫧", kind:"scrub", line:"싹싹 문질러서 괴물을 혼내 주자!" },
+  { key:"rinse",  icon:"🚿", kind:"water", ms:2000, line:"거품을 물로 씻어요. 쏴아~" },
+  { key:"towel",  icon:"🧻", kind:"reach", target:"towel",  line:"이제 수건을 잡아요!" },
+  { key:"dry",    icon:"✨", kind:"rub",   ms:2000, line:"수건으로 쓱쓱 닦아요!" },
+];
+const PRAISE = ["우와, 잘했어!", "최고야!", "멋지다!", "좋아, 그렇지!"];
+
+/* =========================================================
+   DOM / 상태
+   ========================================================= */
+const $ = id => document.getElementById(id);
+const stage = $("stage"), ctx = stage.getContext("2d"), video = $("video");
+const panel = $("panel"), card = $("card");
+let W = innerWidth, H = innerHeight, U = Math.min(W, H);
+let view = { s:1, ox:0, oy:0 };
+let landmarker = null, delegateUsed = "";
+let poses = [], childIdx = -1, childRef = null, childLostAt = 0, regHold = 0;
+let body = null;                          // { cx, cy, sw, head:[x,y] } 화면 좌표
+let hands = { L:null, R:null };           // 화면 좌표, 부드럽게
+let scrubEnergy = 0, handDist = 99, prevRel = null, isScrubbing = false, handMotion = 0;
+let fps = 0, inferMs = 0, frames = 0, fpsT = performance.now(), lastVideoTime = -1;
+let audioCtx = null, waterNode = null, soundOn = true, debugOn = false;
+let shake = 0;
+const particles = [];
+const targets = { faucet:null, soap:null, towel:null, water:null }; // 몸 기준으로 매 프레임 계산 (부드럽게)
+const mascot = { line:"", lineT:0, jump:0 };
+
+/* =========================================================
+   공통 유틸
+   ========================================================= */
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight; U = Math.min(W, H);
+  stage.width = W * dpr; stage.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (video.videoWidth) {
+    const s = Math.max(W / video.videoWidth, H / video.videoHeight);
+    view = { s, ox:(W - video.videoWidth * s) / 2, oy:(H - video.videoHeight * s) / 2 };
+  }
+}
+addEventListener("resize", resize);
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
+function showPanel(html) { card.innerHTML = html; panel.classList.remove("hidden"); }
+function hidePanel() { panel.classList.add("hidden"); }
+
+/* ---------- 소리 ---------- */
+function initAudio() { try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {} }
+function tone(freqs, gap = 0.12, vol = 0.2, type = "sine") {
+  if (!audioCtx) return;
+  freqs.forEach((f, i) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime + i * gap;
+    o.type = type; o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.28);
+    o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + 0.32);
+  });
+}
+function popSound() {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime;
+  o.type = "triangle"; o.frequency.setValueAtTime(900, t); o.frequency.exponentialRampToValueAtTime(140, t + 0.25);
+  g.gain.setValueAtTime(0.3, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+  o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + 0.32);
+  setTimeout(() => tone([1046], 0, 0.12), 120);
+}
+function bubbleBlip() {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime;
+  o.frequency.setValueAtTime(500 + Math.random() * 500, t); o.frequency.exponentialRampToValueAtTime(1400, t + 0.06);
+  g.gain.setValueAtTime(0.05, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.08);
+  o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + 0.1);
+}
+function setWater(on) {
+  if (!audioCtx) return;
+  if (on && soundOn && !waterNode) {
+    const len = audioCtx.sampleRate * 2, buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const src = audioCtx.createBufferSource(); src.buffer = buf; src.loop = true;
+    const f = audioCtx.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = 1200; f.Q.value = 0.6;
+    const g = audioCtx.createGain(); g.gain.value = 0.06;
+    src.connect(f).connect(g).connect(audioCtx.destination); src.start();
+    waterNode = { src, g };
+  } else if ((!on || !soundOn) && waterNode) { try { waterNode.src.stop(); } catch (e) {} waterNode = null; }
+}
+function say(text) {
+  mascot.line = text; mascot.lineT = performance.now(); mascot.jump = performance.now();
+  try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = "ko-KR"; u.rate = 0.95; u.pitch = 1.25; speechSynthesis.speak(u); } catch (e) {}
+}
+
+/* ---------- 파티클 ---------- */
+function burst(x, y, type, n, opt = {}) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, sp = (opt.speed || 4) * (0.4 + Math.random());
+    particles.push({ type, x, y, vx:Math.cos(a) * sp, vy:Math.sin(a) * sp - (opt.up || 0),
+      r:(opt.r || 10) * (0.5 + Math.random()), life:opt.life || 900, max:opt.life || 900,
+      color:opt.color || "#fff", rot:Math.random() * 6, vr:(Math.random() - .5) * .3, text:opt.text });
+  }
+}
+function floatText(x, y, text, color = "#fff") {
+  particles.push({ type:"text", x, y, vx:0, vy:-1.2, r:U * 0.05, life:1100, max:1100, color, text, rot:0, vr:0 });
+}
+
+/* =========================================================
+   카메라 · 모델
+   ========================================================= */
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio:false, video:{ facingMode:"user", width:{ ideal:1280 }, height:{ ideal:720 } } });
+  video.srcObject = stream; await video.play();
+  await new Promise(r => (video.videoWidth ? r() : video.addEventListener("loadedmetadata", r, { once:true })));
+  resize();
+}
+async function loadModel() {
+  const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+  const opts = d => ({ baseOptions:{ modelAssetPath:MODEL_URL, delegate:d }, runningMode:"VIDEO", numPoses:2,
+    minPoseDetectionConfidence:0.5, minPosePresenceConfidence:0.5, minTrackingConfidence:0.5 });
+  try { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("GPU")); delegateUsed = "GPU"; }
+  catch (e) { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("CPU")); delegateUsed = "CPU"; }
+}
+
+/* =========================================================
+   사람 인식 (거울 화면 좌표)
+   ========================================================= */
+const vis = p => p && (p.visibility ?? 1) > 0.5;
+const S = (lm, i) => [view.ox + (1 - lm[i].x) * video.videoWidth * view.s, view.oy + lm[i].y * video.videoHeight * view.s];
+function torso(lm) {
+  if (!vis(lm[11]) || !vis(lm[12])) return null;
+  const a = S(lm, 11), b = S(lm, 12), sw = Math.max(20, Math.hypot(a[0] - b[0], a[1] - b[1]));
+  return { cx:(a[0] + b[0]) / 2, cy:(a[1] + b[1]) / 2, sw, head: vis(lm[0]) ? S(lm, 0) : [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2 - sw] };
+}
+function handPoint(lm, side) {
+  const [w, i] = side === "L" ? [15, 19] : [16, 20];
+  if (vis(lm[w]) && vis(lm[i])) { const a = S(lm, w), b = S(lm, i); return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; }
+  if (vis(lm[w])) return S(lm, w);
+  return null;
+}
+const handsUp = lm => vis(lm[0]) && vis(lm[15]) && vis(lm[16]) && lm[15].y < lm[0].y && lm[16].y < lm[0].y;
+
+function pickChild() {
+  const now = performance.now();
+  if (childRef) {
+    let best = -1, bd = Infinity;
+    poses.forEach((lm, i) => { const t = torso(lm); if (!t) return; const d = Math.hypot(t.cx - childRef.cx, t.cy - childRef.cy) / childRef.sw; if (d < bd) { bd = d; best = i; } });
+    if (best >= 0 && bd < 1.5) {
+      const t = torso(poses[best]); childIdx = best; childLostAt = 0;
+      childRef = { cx:lerp(childRef.cx, t.cx, .5), cy:lerp(childRef.cy, t.cy, .5), sw:lerp(childRef.sw, t.sw, .2) };
+      return;
+    }
+    childIdx = -1; if (!childLostAt) childLostAt = now;
+    if (now - childLostAt > 2500) childRef = null;
+    return;
+  }
+  childIdx = -1;
+  if (game.state !== "register" && poses.length === 1 && torso(poses[0])) { childRef = torso(poses[0]); childIdx = 0; return; }
+  const up = poses.findIndex(handsUp);
+  if (up >= 0) {
+    if (++regHold > 20) {
+      const t = torso(poses[up]);
+      if (t) { childRef = t; childIdx = up; regHold = 0; if (game.state === "register") game.onRegistered(); else { tone([659, 784]); say("찾았다!"); } }
+    }
+  } else regHold = Math.max(0, regHold - 2);
+}
+
+function processPoses() {
+  pickChild();
+  if (childIdx < 0) { body = null; hands.L = hands.R = null; prevRel = null; scrubEnergy *= .8; isScrubbing = false; return; }
+  const lm = poses[childIdx], t = torso(lm);
+  body = t ? (body ? { cx:lerp(body.cx, t.cx, .4), cy:lerp(body.cy, t.cy, .4), sw:lerp(body.sw, t.sw, .2), head:t.head } : t) : body;
+  let moved = 0;
+  for (const side of ["L", "R"]) {
+    const h = handPoint(lm, side);
+    if (!h) { hands[side] = null; continue; }
+    if (hands[side]) moved += Math.hypot(h[0] - hands[side][0], h[1] - hands[side][1]);
+    hands[side] = hands[side] ? [lerp(hands[side][0], h[0], .55), lerp(hands[side][1], h[1], .55)] : h;
+  }
+  handMotion = lerp(handMotion, body ? moved / body.sw : 0, .3);
+  if (hands.L && hands.R && body) {
+    const rel = [(hands.L[0] - hands.R[0]) / body.sw, (hands.L[1] - hands.R[1]) / body.sw];
+    handDist = Math.hypot(...rel);
+    const e = prevRel ? Math.hypot(rel[0] - prevRel[0], rel[1] - prevRel[1]) : 0;
+    scrubEnergy = lerp(scrubEnergy, e, .2); prevRel = rel;
+  } else { handDist = 99; prevRel = null; scrubEnergy *= .8; }
+  isScrubbing = handDist < SCRUB_CLOSE && scrubEnergy > SCRUB_ENERGY;
+  if (game.state === "play" && body) game.travel += moved / body.sw;
+}
+
+/* 몸 기준으로 물건 배치 (아이 키·거리와 상관없이 팔 닿는 곳에) */
+function updateTargets() {
+  if (!body) return;
+  const { cx, cy, sw } = body, r = Math.max(U * 0.06, sw * 0.55);
+  const want = {
+    faucet: { x:cx, y:Math.max(r * 1.3 + U * .12, cy - sw * 2.0), r },
+    soap:   { x:clamp(cx - sw * 2.1, r + 10, W - r - 10), y:cy + sw * 0.35, r },
+    towel:  { x:clamp(cx + sw * 2.1, r + 10, W - r - 10), y:cy + sw * 0.2, r:r * 1.1 },
+  };
+  for (const k in want) targets[k] = targets[k] ? { x:lerp(targets[k].x, want[k].x, .08), y:lerp(targets[k].y, want[k].y, .08), r:lerp(targets[k].r, want[k].r, .08) } : want[k];
+  const f = targets.faucet;
+  targets.water = { x:f.x, top:f.y + f.r * .9, w:Math.max(sw * 1.5, U * .12) };
+}
+function handsMid() { return hands.L && hands.R ? [(hands.L[0] + hands.R[0]) / 2, (hands.L[1] + hands.R[1]) / 2] : (hands.L || hands.R); }
+function inWater() {
+  const w = targets.water, m = handsMid();
+  return w && m && Math.abs(m[0] - w.x) < w.w * .75 && m[1] > w.top;
+}
+
+/* =========================================================
+   세균 괴물
+   ========================================================= */
+const GERM_COLORS = ["#7bd34f", "#b06be0", "#ff8a3d", "#3fc1c9", "#f25f8b", "#c7d93b"];
+let germs = [];
+function spawnGerms() {
+  germs = [];
+  for (let i = 0; i < GERM_COUNT; i++) {
+    const side = i % 2 ? "R" : "L", k = Math.floor(i / 2);
+    const ang = -Math.PI / 2 + (k - 1) * 1.1 + (side === "L" ? -0.3 : 0.3);
+    germs.push({ side, ang, dist:0.55 + (k % 2) * 0.15, color:GERM_COLORS[i], alive:true, popT:0, phase:Math.random() * 6, x:0, y:0 });
+  }
+}
+function germPos(g, now) {
+  const h = hands[g.side]; if (!h || !body) return null;
+  const d = body.sw * g.dist * 0.6, wob = Math.sin(now / 300 + g.phase) * 0.15;
+  return [h[0] + Math.cos(g.ang + wob) * d, h[1] + Math.sin(g.ang + wob) * d];
+}
+function drawGerm(x, y, r, color, now, phase, scared, scale = 1, alpha = 1) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale, scale); ctx.globalAlpha = alpha;
+  // 몸 (울퉁불퉁)
+  ctx.beginPath();
+  for (let i = 0; i <= 40; i++) {
+    const a = i / 40 * Math.PI * 2, rr2 = r * (1 + 0.12 * Math.sin(a * 7 + now / 180 + phase));
+    i ? ctx.lineTo(Math.cos(a) * rr2, Math.sin(a) * rr2) : ctx.moveTo(Math.cos(a) * rr2, Math.sin(a) * rr2);
+  }
+  ctx.fillStyle = color; ctx.fill(); ctx.lineWidth = r * .1; ctx.strokeStyle = "rgba(0,0,0,.25)"; ctx.stroke();
+  // 더듬이
+  ctx.strokeStyle = color; ctx.lineWidth = r * .14; ctx.lineCap = "round";
+  for (const s of [-1, 1]) { ctx.beginPath(); ctx.moveTo(s * r * .35, -r * .8); ctx.lineTo(s * r * .55, -r * 1.25); ctx.stroke(); ctx.beginPath(); ctx.arc(s * r * .55, -r * 1.3, r * .14, 0, 7); ctx.fillStyle = color; ctx.fill(); }
+  // 눈
+  const look = Math.sin(now / 700 + phase) * r * .08;
+  for (const s of [-1, 1]) {
+    ctx.beginPath(); ctx.arc(s * r * .33, -r * .15, r * .27, 0, 7); ctx.fillStyle = "#fff"; ctx.fill();
+    ctx.beginPath(); ctx.arc(s * r * .33 + look, -r * .1, r * .13, 0, 7); ctx.fillStyle = "#1d2b36"; ctx.fill();
+  }
+  // 입
+  ctx.beginPath(); ctx.lineWidth = r * .1; ctx.strokeStyle = "#1d2b36";
+  if (scared) { ctx.ellipse(0, r * .38, r * .2, r * .25, 0, 0, 7); ctx.fillStyle = "#5a1a2a"; ctx.fill(); }
+  else { ctx.arc(0, r * .2, r * .35, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.fillRect(-r * .1, r * .48, r * .14, r * .14); }
+  ctx.restore();
+}
+
+/* =========================================================
+   게임 진행
+   ========================================================= */
+const game = {
+  state:"idle", step:-1, tStart:0, dwell:0, prog:0, popAcc:0, travel:0, records:[], tapOn:false, holding:null,
+  sessionId:"", sessionStart:0, lastT:0, popped:0, shiny:0,
+  waitRegister() { this.state = "register"; childRef = null; regHold = 0; say("안녕! 나는 뽀글이야. 두 손을 머리 위로 번쩍 들어 볼래?"); },
+  onRegistered() {
+    if (this.state !== "register") return;
+    tone([523, 659, 784]); burst(W / 2, H / 2, "star", 18, { color:"#ffd34d", r:14, speed:7 });
+    this.records = []; this.step = -1; this.tapOn = false; this.holding = null; this.popped = 0; this.shiny = 0;
+    this.sessionId = new Date().toISOString().replace(/[:.]/g, "-"); this.sessionStart = Date.now();
+    spawnGerms(); this.state = "wait"; setTimeout(() => this.next(), 900);
+  },
+  next() {
+    this.step++;
+    if (this.step >= STEPS.length) return this.finish();
+    const s = STEPS[this.step];
+    this.tStart = performance.now(); this.dwell = 0; this.prog = 0; this.popAcc = 0; this.travel = 0;
+    this.state = "play"; say(s.line);
+  },
+  complete(result) {
+    const s = STEPS[this.step];
+    if (s.key !== "intro") this.records.push({ session_id:this.sessionId, step:this.step, step_key:s.key, result,
+      duration_ms:Math.round(performance.now() - this.tStart), germs_popped:this.popped, hand_movement:this.travel.toFixed(1),
+      timestamp:new Date().toISOString() });
+    if (s.key === "tap") { this.tapOn = true; setWater(true); }
+    if (s.key === "soap") this.holding = "soap";
+    if (s.key === "scrub") { this.holding = null; germs.forEach(g => { if (g.alive) { g.alive = false; g.popT = performance.now(); } }); }
+    if (s.key === "rinse") { this.tapOn = false; setWater(false); }
+    if (s.key === "towel") this.holding = "towel";
+    if (s.key === "dry") { this.holding = null; this.shiny = performance.now(); }
+    if (result === "success" && s.key !== "intro") {
+      tone([659, 880]); const m = handsMid() || [W / 2, H / 2];
+      burst(m[0], m[1], "star", 14, { color:"#ffd34d", r:12, speed:6 });
+      if (s.key !== "scrub") say(PRAISE[this.step % PRAISE.length]);
+    }
+    this.state = "wait"; setTimeout(() => this.next(), s.key === "intro" ? 0 : 1500);
+  },
+  update(now, dt) {
+    if (this.state !== "play") return;
+    const s = STEPS[this.step];
+    if (s.kind === "auto") { if (now - this.tStart > s.ms) this.complete("success"); return; }
+    if (!body) return;
+    if (s.kind === "reach") {
+      const z = targets[s.target];
+      const inZone = z && ["L", "R"].some(k => hands[k] && Math.hypot(hands[k][0] - z.x, hands[k][1] - z.y) < z.r * 1.25);
+      this.dwell = inZone ? this.dwell + dt : Math.max(0, this.dwell - dt * 2);
+      if (this.dwell >= DWELL_MS) { const z2 = targets[s.target]; burst(z2.x, z2.y, s.target === "soap" ? "bubble" : "star", 12, { r:14, speed:5, color:"#fff" }); return this.complete("success"); }
+    } else if (s.kind === "water") {
+      if (inWater()) {
+        this.prog += dt;
+        const m = handsMid(); if (Math.random() < .5) burst(m[0], m[1], "drop", 2, { color:"#6cc3ff", r:7, speed:5, up:2 });
+        if (s.key === "rinse" && Math.random() < .3) burst(m[0], m[1], "bubble", 1, { r:12, speed:2, up:1.5 });
+        if (this.prog >= s.ms) return this.complete("success");
+      }
+    } else if (s.kind === "scrub") {
+      if (isScrubbing) {
+        this.popAcc += dt;
+        const m = handsMid(); if (m && Math.random() < .6) { burst(m[0], m[1], "bubble", 1, { r:16, speed:2.5, up:1.5, life:1400 }); if (Math.random() < .25) bubbleBlip(); }
+        if (this.popAcc >= POP_EVERY_MS) {
+          this.popAcc = 0;
+          const g = germs.find(g => g.alive);
+          if (g) {
+            g.alive = false; g.popT = now; this.popped++;
+            const p = germPos(g, now) || m || [W / 2, H / 2];
+            popSound(); shake = now;
+            burst(p[0], p[1], "bubble", 10, { r:14, speed:7, life:900 });
+            burst(p[0], p[1], "star", 8, { color:g.color, r:10, speed:8 });
+            floatText(p[0], p[1] - body.sw * .3, ["으악!", "안 돼~", "뿅!", "도망가자!"][this.popped % 4], g.color);
+          }
+          if (!germs.some(g => g.alive)) { say(`세균 괴물 ${GERM_COUNT}마리를 모두 물리쳤어!`); return this.complete("success"); }
+        }
+      }
+    } else if (s.kind === "rub") {
+      if (isScrubbing || (handDist < SCRUB_CLOSE * 1.3 && handMotion > 0.06)) {
+        this.prog += dt; const m = handsMid(); if (m && Math.random() < .4) burst(m[0], m[1], "spark", 1, { color:"#fff7c2", r:8, speed:3 });
+        if (this.prog >= s.ms) return this.complete("success");
+      }
+    }
+    if (now - this.tStart > STEP_TIMEOUT_MS) { say("괜찮아, 엄마 아빠랑 같이 해 보자!"); this.complete("timeout"); }
+  },
+  skip() { if (this.state === "play") this.complete("skipped"); },
+  finish() {
+    this.state = "done";
+    for (let i = 0; i < 5; i++) setTimeout(() => burst(W * (.2 + .15 * i), H * .3, "confetti", 30, { speed:9, r:9, life:2200, up:4 }), i * 180);
+    tone([523, 659, 784, 1046], .15, .22);
+    say("반짝반짝 깨끗한 손이 되었어! 정말 잘했어!");
+    let stickers = 0; try { stickers = (+localStorage.getItem("cocomove_stickers") || 0) + 1; localStorage.setItem("cocomove_stickers", stickers); } catch (e) {}
+    const ok = this.records.filter(r => r.result === "success").length, total = this.records.length;
+    const mins = ((Date.now() - this.sessionStart) / 60000).toFixed(1);
+    setTimeout(() => {
+      showPanel(`<div class="sticker">🏅</div><h1>세균 괴물 퇴치 성공!</h1>
+        <p>스티커를 받았어요! 지금까지 모은 스티커 <b>${stickers}개</b></p>
+        <div class="stats">
+          <div class="stat"><b>${this.popped}마리</b><span>물리친 괴물</span></div>
+          <div class="stat"><b>${ok}/${total}</b><span>혼자 해낸 단계</span></div>
+          <div class="stat"><b>${mins}분</b><span>활동 시간</span></div>
+        </div>
+        <button class="btn" id="again">또 하기</button>
+        <button class="btn secondary" id="csv">기록 내려받기</button>`);
+      $("again").onclick = () => { hidePanel(); this.waitRegister(); };
+      $("csv").onclick = () => downloadCSV(this.records);
+    }, 2600);
+  }
+};
+function downloadCSV(rows) {
+  if (!rows.length) return;
+  const cols = Object.keys(rows[0]), esc = v => `"${String(v).replace(/"/g, '""')}"`;
+  const csv = "﻿" + [cols.join(","), ...rows.map(r => cols.map(c => esc(r[c])).join(","))].join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type:"text/csv;charset=utf-8" }));
+  a.download = `cocomove_germ_${rows[0].session_id}.csv`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* =========================================================
+   그리기
+   ========================================================= */
+function glow(x, y, r, now) {
+  const p = .5 + .5 * Math.sin(now / 350);
+  const g = ctx.createRadialGradient(x, y, r * .6, x, y, r * (1.6 + .2 * p));
+  g.addColorStop(0, `rgba(255,225,90,${.55 + .3 * p})`); g.addColorStop(1, "rgba(255,225,90,0)");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r * 1.9, 0, 7); ctx.fill();
+}
+function drawFaucet(f, now, isTarget) {
+  if (isTarget) glow(f.x, f.y, f.r, now);
+  const r = f.r;
+  // 벽 파이프
+  rr(f.x - r * .25, f.y - r * 1.4, r * .5, r * .9, r * .15); ctx.fillStyle = "#b8c7d3"; ctx.fill();
+  // 꼭지 몸통
+  rr(f.x - r * .9, f.y - r * .55, r * 1.8, r * .75, r * .35);
+  const g = ctx.createLinearGradient(0, f.y - r * .55, 0, f.y + r * .2); g.addColorStop(0, "#f4f8fb"); g.addColorStop(1, "#9fb4c2");
+  ctx.fillStyle = g; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = "#7f95a5"; ctx.stroke();
+  // 주둥이
+  rr(f.x - r * .22, f.y + r * .1, r * .44, r * .55, r * .12); ctx.fillStyle = "#c9d6df"; ctx.fill(); ctx.stroke();
+  // 손잡이
+  const ang = game.tapOn ? .6 : 0;
+  ctx.save(); ctx.translate(f.x, f.y - r * .7); ctx.rotate(ang);
+  rr(-r * .5, -r * .18, r, r * .36, r * .18); ctx.fillStyle = game.tapOn ? "#4fa3e0" : "#e5484d"; ctx.fill();
+  ctx.restore();
+}
+function drawWater(now) {
+  const w = targets.water; if (!w || !game.tapOn) return;
+  const g = ctx.createLinearGradient(w.x - w.w / 2, 0, w.x + w.w / 2, 0);
+  g.addColorStop(0, "rgba(110,190,255,.05)"); g.addColorStop(.5, "rgba(140,210,255,.55)"); g.addColorStop(1, "rgba(110,190,255,.05)");
+  ctx.fillStyle = g; ctx.fillRect(w.x - w.w / 2, w.top, w.w, H - w.top);
+  ctx.strokeStyle = "rgba(255,255,255,.55)"; ctx.lineWidth = 3;
+  for (let i = 0; i < 7; i++) {
+    const x = w.x + (i - 3) * w.w / 9, len = 40, yy = w.top + ((now * .6 + i * 97) % (H - w.top));
+    ctx.beginPath(); ctx.moveTo(x, yy); ctx.lineTo(x, yy + len); ctx.stroke();
+  }
+}
+function drawSoap(z, now, isTarget) {
+  if (isTarget) glow(z.x, z.y, z.r, now);
+  const bob = Math.sin(now / 400) * z.r * .08, r = z.r;
+  ctx.save(); ctx.translate(z.x, z.y + bob); ctx.rotate(-.12);
+  rr(-r * .85, -r * .5, r * 1.7, r, r * .4);
+  const g = ctx.createLinearGradient(0, -r * .5, 0, r * .5); g.addColorStop(0, "#ffc2dc"); g.addColorStop(1, "#ff7fb1");
+  ctx.fillStyle = g; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = "#e0619a"; ctx.stroke();
+  ctx.fillStyle = "rgba(255,255,255,.6)"; rr(-r * .6, -r * .38, r * .7, r * .16, r * .08); ctx.fill();
+  ctx.restore();
+  for (let i = 0; i < 3; i++) { const t = (now / 900 + i / 3) % 1; ctx.beginPath(); ctx.arc(z.x + (i - 1) * r * .5, z.y - r * .6 - t * r, r * .12 * (1 - t * .5), 0, 7); ctx.strokeStyle = `rgba(255,255,255,${1 - t})`; ctx.lineWidth = 2; ctx.stroke(); }
+}
+function drawTowel(z, now, isTarget) {
+  if (isTarget) glow(z.x, z.y, z.r, now);
+  const r = z.r, sway = Math.sin(now / 600) * .05;
+  ctx.save(); ctx.translate(z.x, z.y - r * .9); ctx.rotate(sway);
+  ctx.fillStyle = "#c08a5a"; rr(-r * .95, -r * .08, r * 1.9, r * .16, r * .08); ctx.fill();
+  rr(-r * .72, 0, r * 1.44, r * 1.8, r * .18); ctx.fillStyle = "#6fcf97"; ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.fillRect(-r * .72, r * 1.3, r * 1.44, r * .14); ctx.fillRect(-r * .72, r * 1.5, r * 1.44, r * .07);
+  ctx.restore();
+}
+function drawDwell(z) {
+  if (!z || game.dwell <= 0) return;
+  ctx.beginPath(); ctx.arc(z.x, z.y, z.r * 1.35, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, game.dwell / DWELL_MS));
+  ctx.strokeStyle = "#ffb703"; ctx.lineWidth = 12; ctx.lineCap = "round"; ctx.stroke(); ctx.lineCap = "butt";
+}
+function drawHands(now) {
+  for (const side of ["L", "R"]) {
+    const h = hands[side]; if (!h || !body) continue;
+    const r = body.sw * .32;
+    if (game.holding === "soap") { ctx.globalAlpha = .9; ctx.beginPath(); ctx.arc(h[0], h[1], r * .9, 0, 7); ctx.fillStyle = "rgba(255,160,200,.35)"; ctx.fill(); ctx.globalAlpha = 1; }
+    if (game.holding === "towel") { ctx.beginPath(); ctx.arc(h[0], h[1], r * .9, 0, 7); ctx.fillStyle = "rgba(111,207,151,.35)"; ctx.fill(); }
+    if (game.shiny && now - game.shiny < 6000) for (let i = 0; i < 3; i++) {
+      const a = now / 300 + i * 2.1; ctx.font = `${r * .6}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("✨", h[0] + Math.cos(a) * r, h[1] + Math.sin(a) * r);
+    }
+    ctx.beginPath(); ctx.arc(h[0], h[1], r * .55, 0, 7); ctx.lineWidth = 4;
+    ctx.strokeStyle = isScrubbing ? "rgba(255,230,120,.95)" : "rgba(255,255,255,.75)"; ctx.stroke();
+  }
+}
+function drawGerms(now) {
+  if (!body) return;
+  const scared = game.state === "play" && STEPS[game.step].key === "scrub" && isScrubbing;
+  for (const g of germs) {
+    const p = germPos(g, now); if (!p && g.alive) continue;
+    const r = body.sw * .2;
+    if (g.alive) drawGerm(p[0] + (scared ? (Math.random() - .5) * 6 : 0), p[1], r, g.color, now, g.phase, scared);
+    else if (now - g.popT < 400 && p) { const k = (now - g.popT) / 400; drawGerm(p[0], p[1], r, g.color, now, g.phase, true, 1 + k * .8, 1 - k); }
+  }
+}
+function drawParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i]; p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    const k = p.life / p.max, f = dt / 16;
+    p.x += p.vx * f; p.y += p.vy * f; p.rot += p.vr * f;
+    if (p.type === "bubble") { p.vx *= .96; p.vy = p.vy * .96 - .08 * f; p.x += Math.sin(p.life / 120) * .6; }
+    else if (p.type === "drop" || p.type === "confetti") p.vy += .35 * f;
+    else p.vx *= .94, p.vy *= .94;
+    ctx.save(); ctx.globalAlpha = Math.min(1, k * 1.5); ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+    if (p.type === "bubble") {
+      ctx.beginPath(); ctx.arc(0, 0, p.r, 0, 7);
+      const g = ctx.createRadialGradient(-p.r * .3, -p.r * .3, p.r * .1, 0, 0, p.r);
+      g.addColorStop(0, "rgba(255,255,255,.9)"); g.addColorStop(.7, "rgba(200,235,255,.25)"); g.addColorStop(1, "rgba(160,210,255,.6)");
+      ctx.fillStyle = g; ctx.fill();
+    } else if (p.type === "drop") { ctx.beginPath(); ctx.ellipse(0, 0, p.r * .6, p.r, 0, 0, 7); ctx.fillStyle = p.color; ctx.fill(); }
+    else if (p.type === "star" || p.type === "spark") {
+      ctx.beginPath(); for (let j = 0; j < 10; j++) { const rr2 = j % 2 ? p.r * .45 : p.r, a = j * Math.PI / 5; j ? ctx.lineTo(Math.cos(a) * rr2, Math.sin(a) * rr2) : ctx.moveTo(rr2, 0); }
+      ctx.closePath(); ctx.fillStyle = p.color; ctx.fill();
+    } else if (p.type === "confetti") { ctx.fillStyle = ["#ffb703", "#fb5607", "#3a86ff", "#8338ec", "#06d6a0"][Math.floor(p.r) % 5]; ctx.fillRect(-p.r / 2, -p.r / 4, p.r, p.r / 2); }
+    else if (p.type === "text") {
+      ctx.font = `900 ${p.r}px system-ui, "Noto Sans KR", sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.lineWidth = p.r * .18; ctx.strokeStyle = "#fff"; ctx.strokeText(p.text, 0, 0); ctx.fillStyle = p.color; ctx.fillText(p.text, 0, 0);
+    }
+    ctx.restore();
+  }
+}
+function drawMascot(now) {
+  const r = U * 0.075, x = r * 1.5, baseY = H - r * 1.5;
+  const j = now - mascot.jump < 600 ? Math.sin((now - mascot.jump) / 600 * Math.PI) * r * .6 : 0;
+  const y = baseY - j + Math.sin(now / 500) * r * .05;
+  // 몸 (비눗방울)
+  const g = ctx.createRadialGradient(x - r * .35, y - r * .4, r * .1, x, y, r);
+  g.addColorStop(0, "#ffffff"); g.addColorStop(.6, "#bfe6ff"); g.addColorStop(1, "#7cc4f5");
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fillStyle = g; ctx.fill(); ctx.lineWidth = 4; ctx.strokeStyle = "#5aaee8"; ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(x - r * .4, y - r * .45, r * .2, r * .12, -.6, 0, 7); ctx.fillStyle = "rgba(255,255,255,.95)"; ctx.fill();
+  // 얼굴
+  const blink = (now % 3200) < 120;
+  for (const s of [-1, 1]) {
+    ctx.beginPath(); if (blink) { ctx.moveTo(x + s * r * .3 - r * .1, y - r * .05); ctx.lineTo(x + s * r * .3 + r * .1, y - r * .05); ctx.lineWidth = 4; ctx.strokeStyle = "#1d2b36"; ctx.stroke(); }
+    else { ctx.arc(x + s * r * .3, y - r * .05, r * .11, 0, 7); ctx.fillStyle = "#1d2b36"; ctx.fill(); }
+    ctx.beginPath(); ctx.arc(x + s * r * .55, y + r * .2, r * .12, 0, 7); ctx.fillStyle = "rgba(255,140,170,.55)"; ctx.fill();
+  }
+  ctx.beginPath(); ctx.arc(x, y + r * .15, r * .25, .1 * Math.PI, .9 * Math.PI); ctx.lineWidth = 4; ctx.strokeStyle = "#1d2b36"; ctx.stroke();
+  // 말풍선
+  if (mascot.line && now - mascot.lineT < 7000) {
+    const fs = Math.min(30, W / 34); ctx.font = `800 ${fs}px system-ui, "Noto Sans KR", sans-serif`;
+    const maxW = W * .55, words = mascot.line.split(" "), lines = []; let cur = "";
+    for (const w of words) { const t = cur ? cur + " " + w : w; if (ctx.measureText(t).width > maxW && cur) { lines.push(cur); cur = w; } else cur = t; }
+    lines.push(cur);
+    const bw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 44, bh = lines.length * fs * 1.35 + 28;
+    const bx = x + r * 1.25, by = y - bh / 2 - r * .3;
+    rr(bx, by, bw, bh, 22); ctx.fillStyle = "rgba(255,255,255,.96)"; ctx.fill();
+    ctx.beginPath(); ctx.moveTo(bx + 4, by + bh * .55); ctx.lineTo(bx - 18, by + bh * .75); ctx.lineTo(bx + 4, by + bh * .8); ctx.fill();
+    ctx.fillStyle = "#1d2b36"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+    lines.forEach((l, i) => ctx.fillText(l, bx + 22, by + 14 + i * fs * 1.35));
+  }
+}
+function drawHUD(now) {
+  // 단계 아이콘
+  if (game.step >= 0 && game.state !== "done") {
+    const n = STEPS.length, sz = Math.min(52, W / 16), gap = sz * 1.15, x0 = W / 2 - (n - 1) * gap / 2, y = sz * .9;
+    rr(x0 - sz * .8, y - sz * .75, (n - 1) * gap + sz * 1.6, sz * 1.5, sz * .75); ctx.fillStyle = "rgba(255,255,255,.75)"; ctx.fill();
+    STEPS.forEach((s, i) => {
+      const done = i < game.step || (i === game.step && game.state === "wait"), cur = i === game.step && game.state === "play";
+      ctx.globalAlpha = done || cur ? 1 : .35;
+      const sc = cur ? 1 + .1 * Math.sin(now / 250) : 1;
+      ctx.font = `${sz * .7 * sc}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(s.icon, x0 + i * gap, y);
+      if (done) { ctx.font = `${sz * .35}px system-ui`; ctx.fillText("✅", x0 + i * gap + sz * .3, y + sz * .3); }
+      ctx.globalAlpha = 1;
+    });
+  }
+  // 진행 막대 (물·문지르기·닦기)
+  const s = game.state === "play" ? STEPS[game.step] : null;
+  if (s && (s.kind === "water" || s.kind === "rub")) {
+    const bw = W * .32, bx = W / 2 - bw / 2, by = Math.min(52, W / 16) * 1.9, p = Math.min(1, game.prog / s.ms);
+    rr(bx, by, bw, 22, 11); ctx.fillStyle = "rgba(255,255,255,.8)"; ctx.fill();
+    rr(bx, by, Math.max(22, bw * p), 22, 11); ctx.fillStyle = s.kind === "water" ? "#4fb3f6" : "#ffd34d"; ctx.fill();
+  }
+  if (s && s.kind === "scrub") {
+    const left = germs.filter(g => g.alive).length, fs = Math.min(44, W / 22);
+    ctx.font = `900 ${fs}px system-ui, "Noto Sans KR", sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    const txt = `👾 남은 괴물 ${left}`; const tw = ctx.measureText(txt).width;
+    rr(W / 2 - tw / 2 - 24, Math.min(52, W / 16) * 1.75, tw + 48, fs * 1.5, fs * .75); ctx.fillStyle = "rgba(255,255,255,.88)"; ctx.fill();
+    ctx.fillStyle = "#1d2b36"; ctx.fillText(txt, W / 2, Math.min(52, W / 16) * 1.75 + fs * .75);
+  }
+  // 아이 찾기 안내
+  if (!childRef && (game.state === "register" || game.state === "play" || game.state === "wait")) {
+    const fs = Math.min(54, W / 18); ctx.font = `900 ${fs}px system-ui, "Noto Sans KR", sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    const txt = "🙌 두 손을 머리 위로 번쩍!", tw = ctx.measureText(txt).width;
+    rr(W / 2 - tw / 2 - 30, H * .42 - fs, tw + 60, fs * 2, fs); ctx.fillStyle = "rgba(255,255,255,.92)"; ctx.fill();
+    ctx.fillStyle = "#1d2b36"; ctx.fillText(txt, W / 2, H * .42);
+    if (regHold > 0) { ctx.beginPath(); ctx.arc(W / 2, H * .42 + fs * 2.2, fs * .6, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, regHold / 20)); ctx.strokeStyle = "#ffb703"; ctx.lineWidth = 12; ctx.lineCap = "round"; ctx.stroke(); ctx.lineCap = "butt"; }
+  }
+}
+function render(now, dt) {
+  // 화면 흔들림
+  const sh = now - shake < 250 ? (1 - (now - shake) / 250) * 10 : 0;
+  ctx.save(); ctx.translate((Math.random() - .5) * sh, (Math.random() - .5) * sh);
+  // 거울 카메라 (화면 꽉 차게)
+  if (video.videoWidth) {
+    ctx.save(); ctx.translate(view.ox + video.videoWidth * view.s, view.oy); ctx.scale(-view.s, view.s);
+    ctx.drawImage(video, 0, 0); ctx.restore();
+    // 부드러운 색감 + 가장자리 어둡게
+    ctx.fillStyle = "rgba(255,245,230,.08)"; ctx.fillRect(0, 0, W, H);
+    const v = ctx.createRadialGradient(W / 2, H / 2, U * .45, W / 2, H / 2, Math.hypot(W, H) * .6);
+    v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(20,40,70,.45)"); ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+  } else { ctx.fillStyle = "#cfeaf7"; ctx.fillRect(0, 0, W, H); }
+
+  const s = game.state === "play" ? STEPS[game.step] : null;
+  const showProps = body && game.step >= 1 && game.state !== "done";
+  if (showProps) {
+    drawWater(now);
+    drawFaucet(targets.faucet, now, s && s.target === "faucet");
+    if (game.holding !== "soap" && game.step <= 3) drawSoap(targets.soap, now, s && s.target === "soap");
+    if (game.holding !== "towel" && game.step === 6) drawTowel(targets.towel, now, s && s.target === "towel");
+    if (s && s.kind === "reach") drawDwell(targets[s.target]);
+  }
+  drawHands(now);
+  drawGerms(now);
+  drawParticles(dt);
+  ctx.restore();
+  drawHUD(now);
+  drawMascot(now);
+}
+
+/* =========================================================
+   메인 루프
+   ========================================================= */
+let lastFrame = performance.now();
+function loop() {
+  requestAnimationFrame(loop);
+  const now = performance.now(), dt = Math.min(60, now - lastFrame); lastFrame = now;
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const t0 = performance.now();
+    try { poses = landmarker.detectForVideo(video, now).landmarks || []; } catch (e) { poses = []; }
+    inferMs = lerp(inferMs, performance.now() - t0, .1);
+    processPoses(); frames++;
+  }
+  if (now - fpsT > 1000) { fps = frames * 1000 / (now - fpsT); frames = 0; fpsT = now; }
+  updateTargets();
+  game.update(now, dt);
+  render(now, dt);
+  if (debugOn) $("debug").textContent = `인식 ${fps.toFixed(0)} fps · ${inferMs.toFixed(0)} ms · ${delegateUsed} · 사람 ${poses.length} · 아동 ${childIdx >= 0 ? "O" : "—"} · 손거리 ${handDist < 50 ? handDist.toFixed(2) : "—"} · 문지름 ${scrubEnergy.toFixed(3)}${isScrubbing ? " ✔" : ""}`;
+}
+
+/* =========================================================
+   버튼 · 시작
+   ========================================================= */
+$("btnSkip").onclick = () => game.skip();
+$("btnSound").onclick = () => { soundOn = !soundOn; $("btnSound").textContent = soundOn ? "🔊" : "🔈"; setWater(game.tapOn); };
+$("btnDebug").onclick = () => { debugOn = !debugOn; $("debug").style.display = debugOn ? "block" : "none"; };
+$("btnFull").onclick = () => { try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch (e) {} };
+showPanel(`<div class="sticker">👾🫧</div><h1>세균 괴물 물리치기</h1>
+  <p>태블릿을 가로로 세우고, 아이가 <b>1.5~2m</b> 앞에 서서<br>상반신과 두 팔이 화면에 보이게 해 주세요.</p>
+  <p class="small">카메라 영상은 이 기기 안에서만 처리되고 저장·전송되지 않아요.<br>⏭️ 아이가 어려워하면 보호자가 다음 단계로 · 🐞 인식 정보 보기</p>
+  <button class="btn" id="boot">시작하기</button>`);
+$("boot").onclick = async () => {
+  initAudio(); try { await document.documentElement.requestFullscreen(); } catch (e) {}
+  try { await navigator.wakeLock?.request("screen"); } catch (e) {}
+  showPanel(`<h1>준비 중…</h1><p>카메라와 동작 인식 모델을 불러오고 있어요.<br>처음에는 10~20초 걸릴 수 있어요.</p>`);
+  try { await startCamera(); await loadModel(); }
+  catch (e) {
+    showPanel(`<h1>문제가 생겼어요</h1><p>${String(e.message || e)}</p><p class="small">카메라 권한과 인터넷 연결을 확인해 주세요.</p><button class="btn" onclick="location.reload()">다시 시도</button>`);
+    return;
+  }
+  hidePanel(); game.waitRegister();
+};
+resize(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
