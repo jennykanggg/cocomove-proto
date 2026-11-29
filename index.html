@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>CoCoMove 시제품 · 빠지지마</title>
+<style>
+  :root { --ink:#1d2b36; --card:#ffffff; --accent:#ffb703; --ok:#2a9d8f; --muted:#6b7c8a; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { height:100%; overflow:hidden; background:#0b2e47; color:var(--ink);
+    font-family: system-ui, -apple-system, "Noto Sans KR", "Apple SD Gothic Neo", sans-serif;
+    touch-action:none; user-select:none; -webkit-user-select:none; }
+  #stage { position:fixed; inset:0; width:100vw; height:100vh; display:block; }
+
+  #camBox { position:fixed; background:#000; border-radius:16px; overflow:hidden;
+    box-shadow:0 6px 24px rgba(0,0,0,.35); z-index:5; }
+  #camBox.big { border-radius:0; box-shadow:none; }
+  #cam { display:block; width:100%; height:100%; }
+
+  .topbtns { position:fixed; top:14px; right:14px; display:flex; gap:10px; z-index:20; }
+  .iconbtn { width:56px; height:56px; border-radius:16px; border:none; font-size:26px;
+    background:rgba(255,255,255,.92); box-shadow:0 2px 10px rgba(0,0,0,.25); }
+  .iconbtn:active { transform:scale(.95); }
+
+  #debug { position:fixed; left:12px; bottom:10px; color:rgba(255,255,255,.75); font-size:13px;
+    z-index:20; font-variant-numeric:tabular-nums; }
+
+  #panel { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    background:rgba(6,25,40,.55); z-index:30; }
+  #panel.hidden { display:none; }
+  .card { background:var(--card); border-radius:28px; padding:40px 48px; max-width:640px; width:88vw;
+    text-align:center; box-shadow:0 10px 40px rgba(0,0,0,.3); }
+  .card h1 { font-size:34px; margin-bottom:14px; }
+  .card p { font-size:20px; line-height:1.6; color:#33444f; margin-bottom:12px; }
+  .card .small { font-size:15px; color:var(--muted); }
+  .btn { display:inline-block; min-width:200px; padding:18px 30px; margin:10px 8px 0; border:none;
+    border-radius:18px; font-size:22px; font-weight:700; background:var(--accent); color:#1d2b36; }
+  .btn.secondary { background:#e6edf2; }
+  .btn:disabled { opacity:.4; }
+  .stats { display:flex; gap:14px; justify-content:center; margin:18px 0 8px; flex-wrap:wrap; }
+  .stat { background:#f2f6f9; border-radius:16px; padding:14px 18px; min-width:120px; }
+  .stat b { display:block; font-size:30px; }
+  .stat span { font-size:14px; color:var(--muted); }
+
+  #calibBar { position:fixed; top:0; left:0; right:0; z-index:25; padding:14px 18px;
+    background:rgba(255,255,255,.95); display:none; align-items:center; gap:12px; flex-wrap:wrap; }
+  #calibBar.show { display:flex; }
+  #calibText { flex:1 1 380px; font-size:19px; line-height:1.45; }
+  #calibBar .btn { min-width:auto; padding:12px 18px; font-size:18px; margin:0; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="camBox"><canvas id="cam"></canvas></div>
+<video id="video" playsinline muted style="display:none"></video>
+
+<div class="topbtns">
+  <button class="iconbtn" id="btnCalib" title="매트 맞추기">⚙️</button>
+  <button class="iconbtn" id="btnCam" title="카메라 크게/작게">📷</button>
+  <button class="iconbtn" id="btnFull" title="전체화면">⛶</button>
+</div>
+<div id="debug"></div>
+
+<div id="calibBar">
+  <div id="calibText"></div>
+  <button class="btn secondary" id="cReset">다시</button>
+  <button class="btn secondary" id="cRot">180° 돌리기</button>
+  <button class="btn secondary" id="cFlip">좌우 바꾸기</button>
+  <button class="btn" id="cDone" disabled>완료</button>
+</div>
+
+<div id="panel"><div class="card" id="card"></div></div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+/* ===================== 설정 ===================== */
+const WASM_URL  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+
+// 기존 CoCoMove 매트(mat_config.json) 치수와 버튼 위치, 단위 mm
+const MAT = { w:1500, h:900 };
+const STONES = [
+  { id:0, name:"초록 하트",     color:"#3bb273", shape:"heart",    x:1250, y:675 },
+  { id:1, name:"보라 동그라미", color:"#8e6bd6", shape:"circle",   x:750,  y:675 },
+  { id:2, name:"주황 구름",     color:"#f39237", shape:"cloud",    x:250,  y:675 },
+  { id:3, name:"빨간 세모",     color:"#e5484d", shape:"triangle", x:1250, y:225 },
+  { id:4, name:"노란 별",       color:"#f5c518", shape:"star",     x:750,  y:225 },
+  { id:5, name:"파란 네모",     color:"#3b82f6", shape:"square",   x:250,  y:225 },
+];
+const STONE_R_MM   = 180;   // 돌 반지름
+const HIT_R_MM     = 190;   // 발이 이 안에 들어오면 밟은 것
+const PRESS_FRAMES = 3;     // 연속 n프레임 들어와야 '밟음'
+const RELEASE_FRAMES = 6;   // 연속 n프레임 벗어나야 '뗌'
+const TRIALS       = 10;    // 한 판에 돌 개수
+const TRIAL_TIMEOUT_MS = 20000;
+
+/* ===================== DOM ===================== */
+const $ = id => document.getElementById(id);
+const stage = $("stage"), sctx = stage.getContext("2d");
+const cam = $("cam"), cctx = cam.getContext("2d");
+const camBox = $("camBox"), video = $("video");
+const panel = $("panel"), card = $("card");
+
+/* ===================== 상태 ===================== */
+let landmarker = null, delegateUsed = "";
+let camBig = false, calibrating = false;
+let calib = loadCalib();          // { pts:[[u,v]x4] (0~1, 카메라 화면 기준), rot:bool, flip:bool }
+let H = null, Hinv = null;        // 카메라 픽셀 <-> 매트 정규좌표(보이는 방향 기준)
+let poses = [], childIdx = -1;
+let feet = { L:null, R:null };    // 매트 정규좌표(보이는 방향), 부드럽게 처리됨
+let feetMiss = { L:0, R:0 };
+const pressCnt = new Array(6).fill(0), releaseCnt = new Array(6).fill(0);
+const pressed = new Array(6).fill(false);
+let fps = 0, inferMs = 0, frameCount = 0, fpsT = performance.now(), lastVideoTime = -1;
+let audioCtx = null;
+
+/* ===================== 좌표 변환 (호모그래피) ===================== */
+function solve(A, b) {
+  const n = b.length, M = A.map((r, i) => [...r, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / M[c][c];
+      for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  return M.map((r, i) => r[n] / r[i]);
+}
+function homography(src, dst) {
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = src[i], [u, v] = dst[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v);
+  }
+  const h = solve(A, b);
+  return h ? [...h, 1] : null;
+}
+function applyH(h, x, y) {
+  const w = h[6] * x + h[7] * y + h[8];
+  return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w];
+}
+// 보이는 방향(view) 정규좌표 <-> 실제 매트 정규좌표. 회전/반전은 자기 자신이 역함수.
+function orient(u, v) {
+  if (calib.flip) u = 1 - u;
+  if (calib.rot) { u = 1 - u; v = 1 - v; }
+  return [u, v];
+}
+const VIEW_CORNERS = [[0, 0], [1, 0], [1, 1], [0, 1]]; // 먼쪽왼, 먼쪽오, 가까운오, 가까운왼
+function rebuildH() {
+  H = Hinv = null;
+  if (!calib.pts || calib.pts.length !== 4 || !cam.width) return;
+  const px = calib.pts.map(([u, v]) => [u * cam.width, v * cam.height]);
+  H = homography(px, VIEW_CORNERS);
+  Hinv = homography(VIEW_CORNERS, px);
+}
+function stoneView(s) { return orient(s.x / MAT.w, s.y / MAT.h); }
+
+/* ===================== 보정값 저장 ===================== */
+function loadCalib() {
+  try { const c = JSON.parse(localStorage.getItem("cocomove_calib") || "null"); if (c && c.pts) return c; } catch (e) {}
+  return { pts: [], rot: false, flip: false };
+}
+function saveCalib() { try { localStorage.setItem("cocomove_calib", JSON.stringify(calib)); } catch (e) {} }
+
+/* ===================== 화면 배치 ===================== */
+function layout() {
+  const dpr = window.devicePixelRatio || 1;
+  stage.width = innerWidth * dpr; stage.height = innerHeight * dpr;
+  sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const ar = cam.width && cam.height ? cam.width / cam.height : 16 / 9;
+  let w, h, l, t;
+  if (camBig) {
+    const s = Math.min(innerWidth / ar, innerHeight);
+    h = s; w = s * ar; l = (innerWidth - w) / 2; t = (innerHeight - h) / 2;
+  } else {
+    w = innerWidth * 0.24; h = w / ar; l = innerWidth - w - 16; t = innerHeight - h - 16;
+  }
+  Object.assign(camBox.style, { width: w + "px", height: h + "px", left: l + "px", top: t + "px" });
+  camBox.classList.toggle("big", camBig);
+}
+addEventListener("resize", layout);
+
+/* ===================== 패널 ===================== */
+function showPanel(html) { card.innerHTML = html; panel.classList.remove("hidden"); }
+function hidePanel() { panel.classList.add("hidden"); }
+
+/* ===================== 소리 ===================== */
+function initAudio() { try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {} }
+function chime(ok = true) {
+  if (!audioCtx) return;
+  const notes = ok ? [659, 880] : [440];
+  notes.forEach((f, i) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime + i * 0.13;
+    o.type = "sine"; o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.35);
+    o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + 0.4);
+  });
+}
+function say(text) {
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text); u.lang = "ko-KR"; u.rate = 0.9; u.pitch = 1.1;
+    speechSynthesis.speak(u);
+  } catch (e) {}
+}
+function josa(word) { // 을/를
+  const c = word.charCodeAt(word.length - 1);
+  if (c < 0xac00 || c > 0xd7a3) return "를";
+  return (c - 0xac00) % 28 ? "을" : "를";
+}
+
+/* ===================== 카메라 + 모델 ===================== */
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false, video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }
+  });
+  video.srcObject = stream;
+  await video.play();
+  await new Promise(r => (video.videoWidth ? r() : video.addEventListener("loadedmetadata", r, { once: true })));
+  cam.width = video.videoWidth; cam.height = video.videoHeight;
+  rebuildH(); layout();
+}
+async function loadModel() {
+  const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+  const opts = d => ({
+    baseOptions: { modelAssetPath: MODEL_URL, delegate: d }, runningMode: "VIDEO", numPoses: 2,
+    minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5
+  });
+  try { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("GPU")); delegateUsed = "GPU"; }
+  catch (e) { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("CPU")); delegateUsed = "CPU"; }
+}
+
+/* ===================== 발 위치 ===================== */
+const vis = p => p && (p.visibility ?? 1) > 0.5;
+function footPixels(lm) {
+  const out = {};
+  for (const [heel, toe, ank, side] of [[29, 31, 27, "L"], [30, 32, 28, "R"]]) {
+    let x, y;
+    if (vis(lm[heel]) && vis(lm[toe])) { x = (lm[heel].x + lm[toe].x) / 2; y = (lm[heel].y + lm[toe].y) / 2; }
+    else if (vis(lm[ank])) { x = lm[ank].x; y = lm[ank].y + 0.02; }
+    else continue;
+    out[side] = [(1 - x) * cam.width, y * cam.height]; // 거울 화면 기준
+  }
+  return out;
+}
+function processPoses() {
+  childIdx = -1;
+  let rawFeet = {};
+  if (H) {
+    let best = Infinity;
+    poses.forEach((lm, i) => {
+      const fp = footPixels(lm), vs = Object.values(fp).map(([x, y]) => applyH(H, x, y));
+      if (!vs.length) return;
+      const cu = vs.reduce((a, p) => a + p[0], 0) / vs.length, cv = vs.reduce((a, p) => a + p[1], 0) / vs.length;
+      if (cu < -0.15 || cu > 1.15 || cv < -0.15 || cv > 1.15) return; // 매트 위에 없음
+      const d = Math.hypot(cu - 0.5, cv - 0.5);
+      if (d < best) { best = d; childIdx = i; rawFeet = Object.fromEntries(Object.entries(fp).map(([k, [x, y]]) => [k, applyH(H, x, y)])); }
+    });
+  }
+  for (const side of ["L", "R"]) {
+    const r = rawFeet[side];
+    if (r) {
+      feetMiss[side] = 0;
+      if (game.state === "play" && feet[side]) game.travel += Math.hypot((r[0] - feet[side][0]) * MAT.w, (r[1] - feet[side][1]) * MAT.h);
+      feet[side] = feet[side] ? [feet[side][0] * 0.5 + r[0] * 0.5, feet[side][1] * 0.5 + r[1] * 0.5] : r;
+    } else if (++feetMiss[side] > 5) feet[side] = null;
+  }
+  // 돌 판정 (실제 매트 mm 좌표로)
+  for (const s of STONES) {
+    let hit = false;
+    for (const side of ["L", "R"]) {
+      const f = feet[side]; if (!f) continue;
+      const [mu, mv] = orient(f[0], f[1]);
+      if (Math.hypot(mu * MAT.w - s.x, mv * MAT.h - s.y) <= HIT_R_MM) hit = true;
+    }
+    if (hit) { releaseCnt[s.id] = 0; if (!pressed[s.id] && ++pressCnt[s.id] >= PRESS_FRAMES) { pressed[s.id] = true; game.onPress(s.id); } }
+    else { pressCnt[s.id] = 0; if (pressed[s.id] && ++releaseCnt[s.id] >= RELEASE_FRAMES) pressed[s.id] = false; }
+  }
+}
+
+/* ===================== 게임: 빠지지마 ===================== */
+const game = {
+  state: "idle", idx: 0, target: -1, tStart: 0, wrong: [], trials: [], travel: 0, fx: 0, sessionId: "",
+  start() {
+    this.trials = []; this.idx = 0; this.target = -1; this.lastOk = false;
+    this.sessionId = new Date().toISOString().replace(/[:.]/g, "-");
+    this.sessionStart = Date.now();
+    say("돌다리를 건너 볼까요?");
+    setTimeout(() => this.next(), 1800);
+    this.state = "wait";
+  },
+  next() {
+    if (this.idx >= TRIALS) return this.finish();
+    // 직전 돌이나 지금 이미 밟고 있는 돌은 목표로 고르지 않음 (아이가 '떼었다 다시 밟기'를 몰라도 진행되게)
+    let t, guard = 0;
+    do { t = Math.floor(Math.random() * 6); } while ((t === this.target || pressed[t]) && ++guard < 50);
+    this.target = t; this.tStart = performance.now(); this.wrong = []; this.travel = 0; this.state = "play";
+    const n = STONES[t].name; say(`${n}${josa(n)} 밟아요`);
+  },
+  onPress(id) {
+    if (this.state !== "play") return;
+    if (id === this.target) {
+      this.record("success"); chime(true); this.fx = performance.now();
+      say(["잘했어요!", "최고예요!", "멋져요!"][this.idx % 3]);
+      this.idx++; this.state = "wait"; setTimeout(() => this.next(), 1600);
+    } else this.wrong.push(id);
+  },
+  tick() {
+    if (this.state === "play" && performance.now() - this.tStart > TRIAL_TIMEOUT_MS) {
+      this.record("timeout"); say("괜찮아요, 다음 돌로 가 볼까요?");
+      this.idx++; this.state = "wait"; setTimeout(() => this.next(), 1800);
+    }
+  },
+  record(result) {
+    this.lastOk = result === "success";
+    this.trials.push({
+      session_id: this.sessionId, trial: this.idx + 1, target_id: this.target, target_name: STONES[this.target].name,
+      result, rt_ms: Math.round(performance.now() - this.tStart), wrong_steps: this.wrong.length,
+      wrong_ids: this.wrong.join("|"), foot_travel_mm: Math.round(this.travel), timestamp: new Date().toISOString()
+    });
+  },
+  finish() {
+    this.state = "done";
+    const ok = this.trials.filter(t => t.result === "success");
+    const avgRt = ok.length ? (ok.reduce((a, t) => a + t.rt_ms, 0) / ok.length / 1000).toFixed(1) : "-";
+    const travel = (this.trials.reduce((a, t) => a + t.foot_travel_mm, 0) / 1000).toFixed(1);
+    const mins = ((Date.now() - this.sessionStart) / 60000).toFixed(1);
+    say("다 건넜어요! 정말 잘했어요!");
+    showPanel(`<h1>🎉 다 건넜어요!</h1>
+      <div class="stats">
+        <div class="stat"><b>${ok.length}/${TRIALS}</b><span>성공한 돌</span></div>
+        <div class="stat"><b>${avgRt}초</b><span>평균 반응 시간</span></div>
+        <div class="stat"><b>${travel}m</b><span>발 이동 거리</span></div>
+        <div class="stat"><b>${mins}분</b><span>활동 시간</span></div>
+      </div>
+      <button class="btn" id="again">다시 하기</button>
+      <button class="btn secondary" id="csv">기록 내려받기 (CSV)</button>`);
+    $("again").onclick = () => { hidePanel(); this.start(); };
+    $("csv").onclick = () => downloadCSV(this.trials);
+  }
+};
+function downloadCSV(rows) {
+  if (!rows.length) return;
+  const cols = Object.keys(rows[0]);
+  const esc = v => `"${String(v).replace(/"/g, '""')}"`;
+  const csv = "﻿" + [cols.join(","), ...rows.map(r => cols.map(c => esc(r[c])).join(","))].join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  a.download = `cocomove_${rows[0].session_id}.csv`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+/* ===================== 도형 그리기 ===================== */
+function shapePath(ctx, shape, x, y, s) {
+  ctx.beginPath();
+  if (shape === "circle") ctx.arc(x, y, s, 0, Math.PI * 2);
+  else if (shape === "square") ctx.roundRect ? ctx.roundRect(x - s * .85, y - s * .85, s * 1.7, s * 1.7, s * .2) : ctx.rect(x - s * .85, y - s * .85, s * 1.7, s * 1.7);
+  else if (shape === "triangle") { ctx.moveTo(x, y - s); ctx.lineTo(x + s * .95, y + s * .75); ctx.lineTo(x - s * .95, y + s * .75); ctx.closePath(); }
+  else if (shape === "star") {
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 ? s * .45 : s, a = -Math.PI / 2 + i * Math.PI / 5;
+      i ? ctx.lineTo(x + r * Math.cos(a), y + r * Math.sin(a)) : ctx.moveTo(x + r * Math.cos(a), y + r * Math.sin(a));
+    }
+    ctx.closePath();
+  } else if (shape === "heart") {
+    ctx.moveTo(x, y + s * .85);
+    ctx.bezierCurveTo(x - s * 1.35, y - s * .1, x - s * .6, y - s * 1.1, x, y - s * .45);
+    ctx.bezierCurveTo(x + s * .6, y - s * 1.1, x + s * 1.35, y - s * .1, x, y + s * .85);
+  } else if (shape === "cloud") {
+    for (const [dx, dy, r] of [[-.5, .15, .42], [0, -.18, .55], [.5, .15, .42], [0, .3, .4]]) {
+      ctx.moveTo(x + dx * s + r * s, y + dy * s); ctx.arc(x + dx * s, y + dy * s, r * s, 0, Math.PI * 2);
+    }
+  }
+}
+
+/* ===================== 그리기: 게임 화면 ===================== */
+function drawStage(now) {
+  const W = innerWidth, Hh = innerHeight;
+  const g = sctx.createLinearGradient(0, 0, 0, Hh);
+  g.addColorStop(0, "#8fd3f4"); g.addColorStop(1, "#3a8fc7");
+  sctx.fillStyle = g; sctx.fillRect(0, 0, W, Hh);
+  // 잔잔한 물결
+  sctx.strokeStyle = "rgba(255,255,255,.25)"; sctx.lineWidth = 3;
+  for (let row = 0; row < 9; row++) {
+    const y0 = Hh * (0.22 + row * 0.09);
+    sctx.beginPath();
+    for (let x = 0; x <= W; x += 20) sctx.lineTo(x, y0 + Math.sin(x / 60 + now / 900 + row) * 5);
+    sctx.stroke();
+  }
+  // 매트 영역
+  const top = Hh * 0.2, areaH = Hh * 0.76, areaW = W * 0.9;
+  const sc = Math.min(areaW / MAT.w, areaH / MAT.h);
+  const mw = MAT.w * sc, mh = MAT.h * sc, mx = (W - mw) / 2, my = top + (areaH - mh) / 2;
+  const toScreen = (u, v) => [mx + u * mw, my + v * mh];
+  const r = STONE_R_MM * sc;
+
+  for (const s of STONES) {
+    const [u, v] = stoneView(s), [x, y] = toScreen(u, v);
+    const isT = s.id === game.target && (game.state === "play");
+    if (isT) { // 목표 돌: 천천히 숨쉬는 빛
+      const p = 0.5 + 0.5 * Math.sin(now / 380);
+      sctx.beginPath(); sctx.arc(x, y, r * (1.18 + 0.08 * p), 0, Math.PI * 2);
+      sctx.fillStyle = `rgba(255,230,120,${0.35 + 0.35 * p})`; sctx.fill();
+    }
+    sctx.beginPath(); sctx.ellipse(x, y + r * .12, r * 1.02, r * .95, 0, 0, Math.PI * 2);
+    sctx.fillStyle = "rgba(0,40,70,.25)"; sctx.fill();
+    sctx.beginPath(); sctx.arc(x, y, r, 0, Math.PI * 2);
+    sctx.fillStyle = pressed[s.id] ? "#d8d2c4" : "#efe9dc"; sctx.fill();
+    sctx.lineWidth = 4; sctx.strokeStyle = pressed[s.id] ? "#8a7f6a" : "#c9bfa9"; sctx.stroke();
+    const dim = game.state === "play" && !isT;
+    sctx.globalAlpha = dim ? 0.45 : 1;
+    shapePath(sctx, s.shape, x, y, r * .55); sctx.fillStyle = s.color; sctx.fill();
+    sctx.globalAlpha = 1;
+  }
+  // 성공 효과
+  if (game.fx && now - game.fx < 900) {
+    const k = (now - game.fx) / 900;
+    sctx.fillStyle = `rgba(255,200,40,${1 - k})`;
+    for (let i = 0; i < 12; i++) {
+      const a = i * Math.PI / 6, d = 60 + k * 220;
+      shapePath(sctx, "star", W / 2 + Math.cos(a) * d, Hh * .55 + Math.sin(a) * d, 16); sctx.fill();
+    }
+  }
+  // 발 표시
+  for (const side of ["L", "R"]) {
+    const f = feet[side]; if (!f) continue;
+    const [x, y] = toScreen(f[0], f[1]);
+    sctx.beginPath(); sctx.ellipse(x, y, r * .22, r * .32, 0, 0, Math.PI * 2);
+    sctx.fillStyle = "rgba(255,255,255,.95)"; sctx.fill();
+    sctx.lineWidth = 4; sctx.strokeStyle = "#ff7a59"; sctx.stroke();
+  }
+  // 위쪽 안내
+  sctx.textAlign = "center"; sctx.textBaseline = "middle";
+  let msg = "";
+  if (!H) msg = "먼저 ⚙️ 버튼으로 매트를 맞춰요";
+  else if (game.state === "play") msg = `${STONES[game.target].name}${josa(STONES[game.target].name)} 밟아요!`;
+  else if (game.state === "wait" && game.idx > 0) msg = game.lastOk ? "잘했어요!" : "다음 돌로 가요";
+  else if (game.state === "wait") msg = "준비~";
+  if (msg) {
+    const fs = Math.min(64, W / 16);
+    sctx.font = `800 ${fs}px system-ui, "Noto Sans KR", sans-serif`;
+    const tw = sctx.measureText(msg).width + (game.state === "play" ? fs * 1.6 : 0);
+    sctx.fillStyle = "rgba(255,255,255,.95)";
+    sctx.beginPath(); sctx.roundRect ? sctx.roundRect(W / 2 - tw / 2 - 30, Hh * .1 - fs * .8, tw + 60, fs * 1.6, 28) : sctx.rect(W / 2 - tw / 2 - 30, Hh * .1 - fs * .8, tw + 60, fs * 1.6);
+    sctx.fill();
+    if (game.state === "play") {
+      const s = STONES[game.target];
+      shapePath(sctx, s.shape, W / 2 - tw / 2 + fs * .55, Hh * .1, fs * .45); sctx.fillStyle = s.color; sctx.fill();
+      sctx.fillStyle = "#1d2b36"; sctx.fillText(msg, W / 2 + fs * .8, Hh * .1);
+    } else { sctx.fillStyle = "#1d2b36"; sctx.fillText(msg, W / 2, Hh * .1); }
+  }
+  // 진행 점
+  if (game.state === "play" || game.state === "wait") {
+    for (let i = 0; i < TRIALS; i++) {
+      sctx.beginPath(); sctx.arc(W / 2 + (i - (TRIALS - 1) / 2) * 30, Hh * .1 + Math.min(64, W / 16) * 1.1, 9, 0, Math.PI * 2);
+      sctx.fillStyle = i < game.idx ? "#ffb703" : "rgba(255,255,255,.6)"; sctx.fill();
+    }
+  }
+}
+
+/* ===================== 그리기: 카메라 화면 ===================== */
+const BONES = [[11,12],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[27,29],[29,31],[28,30],[30,32],[11,13],[13,15],[12,14],[14,16]];
+function drawCam() {
+  if (!cam.width) return;
+  cctx.save(); cctx.translate(cam.width, 0); cctx.scale(-1, 1);
+  cctx.drawImage(video, 0, 0, cam.width, cam.height); cctx.restore();
+  const k = cam.width / 1280;
+  // 매트 사각형 + 돌 위치
+  const pts = (calib.pts || []).map(([u, v]) => [u * cam.width, v * cam.height]);
+  if (pts.length) {
+    cctx.lineWidth = 4 * k; cctx.strokeStyle = "#ffb703";
+    cctx.beginPath(); pts.forEach(([x, y], i) => i ? cctx.lineTo(x, y) : cctx.moveTo(x, y));
+    if (pts.length === 4) cctx.closePath(); cctx.stroke();
+    if (calibrating) pts.forEach(([x, y], i) => {
+      cctx.beginPath(); cctx.arc(x, y, 22 * k, 0, Math.PI * 2); cctx.fillStyle = "#ffb703"; cctx.fill();
+      cctx.fillStyle = "#1d2b36"; cctx.font = `700 ${24 * k}px system-ui`; cctx.textAlign = "center"; cctx.textBaseline = "middle";
+      cctx.fillText(String(i + 1), x, y);
+    });
+  }
+  if (Hinv) for (const s of STONES) {
+    const [u, v] = stoneView(s), c = applyH(Hinv, u, v);
+    const e = applyH(Hinv, ...orient((s.x + STONE_R_MM) / MAT.w, s.y / MAT.h));
+    const rr = Math.max(8, Math.hypot(e[0] - c[0], e[1] - c[1]));
+    cctx.beginPath(); cctx.ellipse(c[0], c[1], rr, rr * 0.55, 0, 0, Math.PI * 2);
+    cctx.lineWidth = (pressed[s.id] ? 7 : 3) * k; cctx.strokeStyle = s.color; cctx.stroke();
+    shapePath(cctx, s.shape, c[0], c[1], rr * 0.3); cctx.fillStyle = s.color; cctx.fill();
+  }
+  // 뼈대
+  poses.forEach((lm, i) => {
+    const col = i === childIdx ? "#00e5a0" : "rgba(200,200,200,.7)";
+    cctx.strokeStyle = col; cctx.lineWidth = 4 * k;
+    for (const [a, b] of BONES) {
+      if (!vis(lm[a]) || !vis(lm[b])) continue;
+      cctx.beginPath(); cctx.moveTo((1 - lm[a].x) * cam.width, lm[a].y * cam.height);
+      cctx.lineTo((1 - lm[b].x) * cam.width, lm[b].y * cam.height); cctx.stroke();
+    }
+    if (i === childIdx) for (const [x, y] of Object.values(footPixels(lm))) {
+      cctx.beginPath(); cctx.arc(x, y, 10 * k, 0, Math.PI * 2); cctx.fillStyle = "#ff7a59"; cctx.fill();
+    }
+  });
+}
+
+/* ===================== 메인 루프 ===================== */
+function loop() {
+  requestAnimationFrame(loop);
+  const now = performance.now();
+  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const t0 = performance.now();
+    try { poses = landmarker.detectForVideo(video, now).landmarks || []; } catch (e) { poses = []; }
+    inferMs = inferMs * 0.9 + (performance.now() - t0) * 0.1;
+    processPoses(); frameCount++;
+  }
+  if (now - fpsT > 1000) { fps = frameCount * 1000 / (now - fpsT); frameCount = 0; fpsT = now; }
+  game.tick();
+  drawStage(now); drawCam();
+  $("debug").textContent = landmarker ? `인식 ${fps.toFixed(0)} fps · ${inferMs.toFixed(0)} ms · ${delegateUsed} · 사람 ${poses.length}명${childIdx >= 0 ? " · 매트 위 아동 인식" : ""}` : "";
+}
+
+/* ===================== 매트 맞추기 ===================== */
+const CORNER_NAMES = ["① 먼 쪽 왼쪽", "② 먼 쪽 오른쪽", "③ 가까운 쪽 오른쪽", "④ 가까운 쪽 왼쪽"];
+function updateCalibText() {
+  const n = calib.pts.length;
+  $("calibText").innerHTML = n < 4
+    ? `화면에서 매트 모서리를 차례로 눌러주세요: <b>${CORNER_NAMES[n]}</b> (${n}/4)`
+    : `노란 사각형과 색깔 동그라미가 실제 매트 그림과 겹치나요? 다르면 <b>돌리기·좌우 바꾸기</b>, 위치는 번호 점을 끌어서 고쳐요.`;
+  $("cDone").disabled = n < 4;
+}
+function enterCalib() {
+  calibrating = true; camBig = true; game.state = "idle"; hidePanel();
+  if (calib.pts.length !== 4) calib.pts = [];
+  $("calibBar").classList.add("show"); updateCalibText(); layout();
+}
+function exitCalib() {
+  calibrating = false; camBig = false; $("calibBar").classList.remove("show"); saveCalib(); layout();
+  showReady();
+}
+let dragIdx = -1;
+function camPoint(e) {
+  const r = cam.getBoundingClientRect();
+  return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
+}
+cam.addEventListener("pointerdown", e => {
+  if (!calibrating) return;
+  const [u, v] = camPoint(e);
+  let best = -1, bd = 0.05;
+  calib.pts.forEach(([pu, pv], i) => { const d = Math.hypot(pu - u, (pv - v) * cam.height / cam.width); if (d < bd) { bd = d; best = i; } });
+  if (best >= 0) { dragIdx = best; cam.setPointerCapture(e.pointerId); }
+  else if (calib.pts.length < 4) { calib.pts.push([u, v]); rebuildH(); updateCalibText(); }
+});
+cam.addEventListener("pointermove", e => {
+  if (dragIdx < 0) return;
+  calib.pts[dragIdx] = camPoint(e).map(t => Math.min(1, Math.max(0, t))); rebuildH();
+});
+cam.addEventListener("pointerup", () => { dragIdx = -1; });
+$("cReset").onclick = () => { calib.pts = []; rebuildH(); updateCalibText(); };
+$("cRot").onclick = () => { calib.rot = !calib.rot; };
+$("cFlip").onclick = () => { calib.flip = !calib.flip; };
+$("cDone").onclick = exitCalib;
+$("btnCalib").onclick = () => { if (cam.width) enterCalib(); };
+$("btnCam").onclick = () => { if (!calibrating) { camBig = !camBig; layout(); } };
+$("btnFull").onclick = toggleFull;
+function toggleFull() {
+  try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch (e) {}
+}
+
+/* ===================== 시작 흐름 ===================== */
+function showReady() {
+  showPanel(`<h1>🪨 빠지지마</h1>
+    <p>아이가 매트 위에 서면 시작해요.<br>빛나는 돌을 찾아 밟으면 성공!</p>
+    <button class="btn" id="go">게임 시작</button>
+    <button class="btn secondary" id="recal">매트 다시 맞추기</button>
+    <p class="small" style="margin-top:16px">태블릿은 매트 앞 1.5~2m, 아이 전신과 매트가 모두 보이게 세워 주세요.</p>`);
+  $("go").onclick = () => { hidePanel(); game.start(); };
+  $("recal").onclick = enterCalib;
+}
+showPanel(`<h1>CoCoMove 시제품</h1>
+  <p><b>빠지지마</b> · 태블릿 카메라 1대로 매트 밟기 인식 테스트</p>
+  <p class="small">카메라 영상은 이 기기 안에서만 처리되고 어디에도 저장·전송되지 않아요.</p>
+  <button class="btn" id="boot">시작하기</button>`);
+$("boot").onclick = async () => {
+  initAudio(); toggleFull();
+  try { await navigator.wakeLock?.request("screen"); } catch (e) {}
+  showPanel(`<h1>준비 중…</h1><p>카메라와 동작 인식 모델을 불러오고 있어요.<br>처음에는 10~20초 걸릴 수 있어요.</p>`);
+  try {
+    await startCamera();
+    await loadModel();
+  } catch (e) {
+    showPanel(`<h1>문제가 생겼어요</h1><p>${String(e.message || e)}</p>
+      <p class="small">카메라 권한을 허용했는지, 인터넷이 연결되어 있는지 확인해 주세요.</p>
+      <button class="btn" onclick="location.reload()">다시 시도</button>`);
+    return;
+  }
+  if (calib.pts.length === 4) showReady(); else enterCalib();
+};
+layout();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
