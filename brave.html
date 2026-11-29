@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>용감한 병원 놀이 · 데모</title>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { height:100%; overflow:hidden; background:#dff3ff; color:#1d2b36;
+    font-family: system-ui, -apple-system, "Noto Sans KR", "Apple SD Gothic Neo", sans-serif;
+    touch-action:none; user-select:none; -webkit-user-select:none; }
+  canvas { position:fixed; inset:0; width:100vw; height:100vh; display:block; }
+  #cam { z-index:1; }
+  #fx { z-index:2; }
+  #doc { z-index:3; left:0; top:auto; bottom:0; right:auto; width:30vw; height:46vh; pointer-events:none; }
+  #bubble { position:fixed; left:26vw; bottom:24vh; z-index:6; max-width:52vw; background:#fff; border-radius:26px;
+    padding:14px 24px; font-size:clamp(18px,2.6vw,32px); font-weight:800; box-shadow:0 6px 20px rgba(0,0,0,.18); line-height:1.4; }
+  #bubble:empty { display:none; }
+  #bubble::before { content:""; position:absolute; left:-14px; bottom:22px; border:12px solid transparent; border-right-color:#fff; border-left:0; }
+  .topbtns { position:fixed; top:14px; right:14px; display:flex; gap:10px; z-index:20; }
+  .iconbtn { height:54px; min-width:54px; padding:0 14px; border-radius:16px; border:none; font-size:20px; font-weight:800;
+    background:rgba(255,255,255,.92); box-shadow:0 2px 10px rgba(0,0,0,.2); }
+  #stopBtn { background:#ffe1e1; display:none; }
+  #hint { position:fixed; left:50%; transform:translateX(-50%); top:16px; z-index:6; background:rgba(255,255,255,.94);
+    border-radius:18px; padding:10px 20px; font-size:18px; font-weight:700; max-width:60vw; display:none; text-align:center; }
+  #debug { position:fixed; right:12px; bottom:10px; color:#fff; font-size:13px; z-index:20; display:none;
+    background:rgba(0,0,0,.5); padding:4px 8px; border-radius:8px; font-variant-numeric:tabular-nums; }
+  #panel { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(220,240,252,.97); z-index:30; overflow:auto; }
+  #panel.hidden { display:none; }
+  .wrap { width:min(1100px, 94vw); text-align:center; padding:24px 0; }
+  .wrap h1 { font-size:clamp(28px,4vw,44px); margin-bottom:6px; }
+  .wrap .sub { font-size:18px; color:#4b5d6b; margin-bottom:18px; }
+  .grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:16px; }
+  .st { background:#fff; border:none; border-radius:26px; padding:20px 12px 16px; box-shadow:0 6px 0 #c8dbe8, 0 8px 18px rgba(0,0,0,.08);
+    font-family:inherit; color:inherit; position:relative; }
+  .st:active { transform:translateY(3px); box-shadow:0 3px 0 #c8dbe8; }
+  .st .ic { font-size:56px; display:block; }
+  .st .nm { font-size:22px; font-weight:800; display:block; margin-top:6px; }
+  .st .md { position:absolute; top:10px; right:14px; font-size:26px; }
+  .card { background:#fff; border-radius:32px; padding:34px 40px; max-width:680px; width:90vw; margin:auto; box-shadow:0 12px 40px rgba(0,0,0,.18); }
+  .card h1 { font-size:32px; margin-bottom:10px; }
+  .card p { font-size:19px; line-height:1.6; color:#33444f; margin-bottom:10px; }
+  .card .tip { background:#fff7e0; border-radius:18px; padding:14px 18px; text-align:left; font-size:17px; margin:14px 0; }
+  .small { font-size:15px; color:#6b7c8a; }
+  .btn { display:inline-block; min-width:180px; padding:16px 26px; margin:10px 8px 0; border:none; border-radius:20px;
+    font-size:21px; font-weight:800; background:#ffb703; color:#1d2b36; box-shadow:0 4px 0 #d99a00; font-family:inherit; }
+  .btn.secondary { background:#e6edf2; box-shadow:0 4px 0 #c5d1da; }
+  .big { font-size:72px; display:inline-block; animation:pop .7s cubic-bezier(.2,1.6,.4,1) both; }
+  @keyframes pop { from { transform:scale(0) rotate(-30deg); } to { transform:scale(1); } }
+  @media (max-aspect-ratio: 1/1) { .grid { grid-template-columns:repeat(2, 1fr); } }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="cam"></canvas>
+<canvas id="fx"></canvas>
+<canvas id="doc"></canvas>
+<div id="bubble"></div>
+<div id="hint"></div>
+<div class="topbtns">
+  <button class="iconbtn" id="stopBtn">✋ 그만할래요</button>
+  <button class="iconbtn" id="btnDebug" title="인식 정보">🐞</button>
+  <button class="iconbtn" id="btnFull" title="전체화면">⛶</button>
+</div>
+<div id="debug"></div>
+<video id="video" playsinline muted style="display:none"></video>
+<div id="panel"><div id="panelInner"></div></div>
+
+<script type="module">
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { PoseLandmarker, FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+/* =========================================================
+   설정
+   ========================================================= */
+const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const POSE_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+const FACE_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const ROBOT_URLS = ["./RobotExpressive.glb", "https://raw.githubusercontent.com/mrdoob/three.js/r170/examples/models/gltf/RobotExpressive/RobotExpressive.glb"];
+
+const STILL_THR = 0.018;      // 몸 움직임이 이보다 작으면 '가만히'
+const JAW_OPEN_THR = 0.32;    // 입 벌림 정도
+const YAW_THR = 0.22;         // 고개 돌림 정도
+const INTRO_MS = 5200, APPROACH_MS = 3200;
+const HELP_MS = 15000, OFFER_STOP_MS = 40000;
+
+// 정직하게, 짧게, 무엇을 할지 미리 알려주기 (아이에게 "안 아파"라고 거짓말하지 않기)
+const STATIONS = {
+  mouth: { icon:"👄", name:"아~ 입 벌리기", tool:"stick", target:"mouth", cond:"mouth", hold:3000,
+    intro:"목 안을 볼 거야. 막대기로 혀를 살짝 누를 수도 있어. 아~ 하고 크게 벌려 볼까?",
+    act:"아~ 크게! 사자처럼 아~", done:"우와, 목 안이 아주 건강해!",
+    tip:"실제 진료에서는 나무 막대가 혀에 닿아요. 집에서 깨끗한 숟가락 손잡이로 혀를 살짝 대보는 연습을 해보세요. 거울 앞에서 '사자처럼 아~' 놀이도 좋아요." },
+  steth: { icon:"🩺", name:"청진기 콩닥콩닥", tool:"steth", target:"chest", cond:"still", hold:5000,
+    intro:"청진기로 콩닥콩닥 심장 소리를 들어볼 거야. 조금 차가울 수 있어.",
+    act:"가만히~ 콩닥콩닥 들어보자", done:"콩닥콩닥! 심장이 씩씩하게 뛰고 있어!",
+    tip:"청진기가 차가워서 싫어하는 아이가 많아요. 장난감 청진기로 인형 → 엄마 → 아이 순서로 해보세요. 진료 전에 '손으로 데워주세요'라고 부탁해도 괜찮아요." },
+  ear:   { icon:"👂", name:"귀 속 들여다보기", tool:"oto", target:"ear", cond:"ear", hold:3000,
+    intro:"불빛으로 귀 속을 볼 거야. 고개를 옆으로 돌려 줄래?",
+    act:"고개를 옆으로~ 가만히", done:"귀가 아주 깨끗해!",
+    tip:"귀를 볼 때 귓바퀴를 살짝 당겨요. 집에서 손전등으로 귀를 비춰보며 '귀 속에 뭐가 있나~' 놀이를 해보세요. 고개를 잡히는 게 싫은 아이는 스스로 돌리는 연습부터요." },
+  temp:  { icon:"🌡️", name:"체온 재기", tool:"thermo", target:"forehead", cond:"front", hold:3000,
+    intro:"이마에 체온계를 대고 열을 재볼 거야. 삐- 소리가 나.",
+    act:"앞을 보고 가만히~", done:"36.5도! 열이 없어요. 건강해!",
+    tip:"'삐-' 소리에 놀라는 아이가 있어요. 집에 있는 체온계로 소리를 먼저 들려주고, 인형 → 아이 순서로 재보세요." },
+  bp:    { icon:"💪", name:"혈압 재기", tool:"cuff", target:"arm", cond:"arm", hold:5000,
+    intro:"팔에 띠를 감으면 꼭 안아주듯 조여져. 조금 꽉 끼지만 금방 풀려.",
+    act:"팔을 쭉 펴고 가만히~", done:"꼭 조였다가 스르르~ 다 끝났어!",
+    tip:"조이는 느낌이 낯선 아이가 많아요. 엄마 손으로 팔을 '꼬옥~' 감싸 5까지 세고 '스르르' 놓는 놀이를 해보세요. 꽉 조이는 느낌을 예고해 주는 게 중요해요." },
+  shot:  { icon:"💉", name:"주사 맞기 연습", tool:"syringe", target:"arm", cond:"arm", hold:4000,
+    intro:"주사는 따끔할 수 있어. 그래도 금방 끝나. 팔을 내밀고 같이 숫자를 세자.",
+    act:"팔을 쭉~ 같이 세자!", done:"따끔! 끝났어. 정말 용감했어! 반창고 붙여줄게.",
+    tip:"'안 아파'보다 '따끔하지만 금방 끝나'가 신뢰를 지켜요. 주사 맞을 때 같이 셀 숫자(예: 하나 둘 셋)를 미리 정하고, 끝나면 좋아하는 반창고를 고르게 해주세요." },
+};
+const ORDER = ["mouth", "steth", "ear", "temp", "bp", "shot"];
+
+/* =========================================================
+   DOM / 공통
+   ========================================================= */
+const $ = id => document.getElementById(id);
+const camC = $("cam"), cctx = camC.getContext("2d"), fx = $("fx"), fctx = fx.getContext("2d");
+const video = $("video"), bubble = $("bubble"), hint = $("hint"), panel = $("panel"), panelInner = $("panelInner");
+let W = innerWidth, H = innerHeight, U = Math.min(W, H), view = { s:1, ox:0, oy:0 };
+const lerp = (a, b, t) => a + (b - a) * t, clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; U = Math.min(W, H);
+  for (const c of [camC, fx]) { c.width = W * dpr; c.height = H * dpr; }
+  cctx.setTransform(dpr, 0, 0, dpr, 0, 0); fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (video.videoWidth) { const s = Math.max(W / video.videoWidth, H / video.videoHeight); view = { s, ox:(W - video.videoWidth * s) / 2, oy:(H - video.videoHeight * s) / 2 }; }
+  resizeDoc();
+}
+addEventListener("resize", resize);
+function showPanel(html) { panelInner.innerHTML = html; panel.classList.remove("hidden"); }
+function hidePanel() { panel.classList.add("hidden"); }
+function setHint(t) { hint.textContent = t || ""; hint.style.display = t ? "block" : "none"; }
+let audioCtx = null;
+function initAudio() { try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {} }
+function tone(freqs, gap = .12, vol = .18, type = "sine", dur = .28) {
+  if (!audioCtx) return;
+  freqs.forEach((f, i) => { const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime + i * gap;
+    o.type = type; o.frequency.value = f; g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + .02); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + dur + .05); });
+}
+function heartbeat() { if (!audioCtx) return; [0, .18].forEach((d, i) => { const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime + d;
+  o.type = "sine"; o.frequency.setValueAtTime(i ? 55 : 70, t); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(.45, t + .02); g.gain.exponentialRampToValueAtTime(.0001, t + .16);
+  o.connect(g).connect(audioCtx.destination); o.start(t); o.stop(t + .2); }); }
+function speak(text, show = text) {
+  bubble.textContent = show;
+  try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = "ko-KR"; u.rate = .92; u.pitch = 1.25; speechSynthesis.speak(u); } catch (e) {}
+}
+function loadMedals() { try { return JSON.parse(localStorage.getItem("brave_medals") || "{}"); } catch (e) { return {}; } }
+function saveMedals(m) { try { localStorage.setItem("brave_medals", JSON.stringify(m)); } catch (e) {} }
+
+/* =========================================================
+   또또 선생님 (3D)
+   ========================================================= */
+const docC = $("doc");
+const renderer = new THREE.WebGLRenderer({ canvas:docC, antialias:true, alpha:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5)); renderer.toneMapping = THREE.ACESFilmicToneMapping;
+const scene = new THREE.Scene();
+const cam3 = new THREE.PerspectiveCamera(32, 1, .1, 50); cam3.position.set(0, 2.1, 9); cam3.lookAt(0, 1.7, 0);
+scene.add(new THREE.HemisphereLight(0xffffff, 0xbfd9ff, 2.2));
+const key = new THREE.DirectionalLight(0xffffff, 2); key.position.set(3, 6, 5); scene.add(key);
+function resizeDoc() {
+  const w = docC.clientWidth || innerWidth * .3, h = docC.clientHeight || innerHeight * .46;
+  renderer.setSize(w, h, false); cam3.aspect = w / h; cam3.updateProjectionMatrix();
+}
+let robot = null, mixer = null, actions = {}, current = null;
+async function loadRobot() {
+  const loader = new GLTFLoader(); let gltf = null;
+  for (const u of ROBOT_URLS) { try { gltf = await loader.loadAsync(u); break; } catch (e) {} }
+  if (!gltf) return;
+  robot = gltf.scene;
+  const box = new THREE.Box3().setFromObject(robot), s = 3.2 / (box.max.y - box.min.y);
+  robot.scale.setScalar(s); robot.position.y = -box.min.y * s; robot.rotation.y = .35;
+  const bones = {}; robot.traverse(o => { if (o.isBone) bones[o.name] = o; });
+  // 의사 머리 거울(헤드 미러): 머리 크기에 맞춰 월드 좌표로 만들고 머리 뼈에 붙임
+  let headMesh = null; robot.traverse(o => { if (o.isMesh && o.morphTargetDictionary && o.morphTargetDictionary.Surprised !== undefined) headMesh = o; });
+  if (bones.Head && headMesh) {
+    robot.updateMatrixWorld(true);
+    const hb = new THREE.Box3().setFromObject(headMesh), c = hb.getCenter(new THREE.Vector3()), sz = hb.getSize(new THREE.Vector3());
+    const g = new THREE.Group(), r = sz.x * .15;
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(r, r, r * .2, 32), new THREE.MeshStandardMaterial({ color:0xf2fbff, metalness:.7, roughness:.12 }));
+    disc.rotation.x = Math.PI / 2; g.add(disc);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(r, r * .14, 10, 32), new THREE.MeshStandardMaterial({ color:0x8fa3b3, metalness:.5, roughness:.3 })); g.add(ring);
+    const shine = new THREE.Mesh(new THREE.CircleGeometry(r * .35, 20), new THREE.MeshBasicMaterial({ color:0xffffff })); shine.position.set(-r * .3, r * .3, r * .12); g.add(shine);
+    const wm = new THREE.Matrix4().makeTranslation(c.x + sz.x * .05, hb.max.y - sz.y * .12, hb.max.z + r * .2);
+    const local = bones.Head.matrixWorld.clone().invert().multiply(wm);
+    local.decompose(g.position, g.quaternion, g.scale);
+    bones.Head.add(g);
+  }
+  scene.add(robot);
+  mixer = new THREE.AnimationMixer(robot);
+  for (const clip of gltf.animations) { const a = mixer.clipAction(clip); if (!["Idle", "Dance", "Walking"].includes(clip.name)) { a.loop = THREE.LoopOnce; a.clampWhenFinished = true; } actions[clip.name] = a; }
+  current = actions.Idle; current.play();
+  mixer.addEventListener("finished", () => play("Idle"));
+}
+function play(name) { const n = actions[name]; if (!n || n === current) return; n.reset().fadeIn(.25).play(); current && current.fadeOut(.25); current = n;
+  if (name === "Dance") setTimeout(() => { if (current === actions.Dance) play("Idle"); }, 2500); }
+resizeDoc();
+
+/* =========================================================
+   인식: 몸(포즈) + 얼굴
+   ========================================================= */
+let poseLM = null, faceLM = null, delegateUsed = "";
+let poses = [], faces = [], blend = [], childIdx = -1, childRef = null, lostAt = 0;
+let fps = 0, frames = 0, fpsT = performance.now(), lastVT = -1, flip = 0;
+const vis = p => p && (p.visibility ?? 1) > .5;
+const S = (p) => [view.ox + (1 - p.x) * video.videoWidth * view.s, view.oy + p.y * video.videoHeight * view.s];
+function torso(lm) {
+  if (!vis(lm[11]) || !vis(lm[12])) return null;
+  const a = S(lm[11]), b = S(lm[12]);
+  return { cx:(a[0] + b[0]) / 2, cy:(a[1] + b[1]) / 2, sw:Math.max(20, Math.hypot(a[0] - b[0], a[1] - b[1])) };
+}
+function pickChild() {
+  const ts = poses.map(torso), now = performance.now();
+  if (childRef) {
+    let best = -1, bd = Infinity;
+    ts.forEach((t, i) => { if (!t) return; const d = Math.hypot(t.cx - childRef.cx, t.cy - childRef.cy) / childRef.sw; if (d < bd) { bd = d; best = i; } });
+    if (best >= 0 && bd < 1.4) { const t = ts[best]; childIdx = best; lostAt = 0; childRef = { cx:lerp(childRef.cx, t.cx, .5), cy:lerp(childRef.cy, t.cy, .5), sw:lerp(childRef.sw, t.sw, .2) }; return; }
+    childIdx = -1; if (!lostAt) lostAt = now; if (now - lostAt > 2000) childRef = null; return;
+  }
+  let best = -1, sw = Infinity; ts.forEach((t, i) => { if (t && t.sw < sw) { sw = t.sw; best = i; } });
+  childIdx = best; if (best >= 0) childRef = { ...ts[best] };
+}
+camC.addEventListener("pointerdown", e => { // 화면에서 아이를 눌러 직접 지정
+  let best = -1, bd = Infinity;
+  poses.forEach((lm, i) => { const t = torso(lm); if (!t) return; const d = Math.hypot(t.cx - e.clientX, t.cy - e.clientY); if (d < bd) { bd = d; best = i; } });
+  if (best >= 0) { childRef = { ...torso(poses[best]) }; childIdx = best; tone([784, 988]); }
+});
+
+// 아이 상태 (매 프레임 계산)
+const kid = { ok:false, sw:100, chest:null, mouth:null, forehead:null, earL:null, earR:null, arm:null, motion:1, jaw:0, yaw:0, faceOK:false };
+let prevPts = null;
+function analyze() {
+  pickChild();
+  kid.ok = childIdx >= 0;
+  if (!kid.ok) { prevPts = null; kid.motion = lerp(kid.motion, 1, .2); return; }
+  const lm = poses[childIdx], t = torso(lm); if (!t) { kid.ok = false; return; }
+  kid.sw = lerp(kid.sw, t.sw, .3);
+  const sL = S(lm[11]), sR = S(lm[12]);
+  const nose = vis(lm[0]) ? S(lm[0]) : [t.cx, t.cy - t.sw * .9];
+  kid.chest = [t.cx, t.cy + t.sw * .45];
+  // 움직임: 코와 양 어깨의 프레임 간 이동 (어깨너비 기준)
+  const pts = [nose, sL, sR];
+  if (prevPts) { const m = pts.reduce((a, p, i) => a + Math.hypot(p[0] - prevPts[i][0], p[1] - prevPts[i][1]), 0) / 3 / t.sw; kid.motion = lerp(kid.motion, m, .25); }
+  prevPts = pts;
+  // 팔 내밀기: 한쪽 팔이 쭉 펴져서 어깨에서 멀리
+  kid.arm = null;
+  for (const [s, e, w] of [[11, 13, 15], [12, 14, 16]]) {
+    if (!vis(lm[s]) || !vis(lm[e]) || !vis(lm[w])) continue;
+    const Sp = S(lm[s]), Ep = S(lm[e]), Wp = S(lm[w]);
+    const reach = Math.hypot(Wp[0] - Sp[0], Wp[1] - Sp[1]) / t.sw;
+    const straight = Math.hypot(Wp[0] - Sp[0], Wp[1] - Sp[1]) / (Math.hypot(Ep[0] - Sp[0], Ep[1] - Sp[1]) + Math.hypot(Wp[0] - Ep[0], Wp[1] - Ep[1]) + 1e-6);
+    const notUp = Wp[1] > Sp[1] - t.sw * .9;
+    if (reach > 1.05 && straight > .85 && notUp && (!kid.arm || reach > kid.arm.reach)) kid.arm = { reach, s:Sp, e:Ep, w:Wp, mid:[(Sp[0] + Ep[0]) / 2, (Sp[1] + Ep[1]) / 2], ang:Math.atan2(Ep[1] - Sp[1], Ep[0] - Sp[0]) };
+  }
+  // 얼굴: 아이 코와 가장 가까운 얼굴
+  kid.faceOK = false;
+  let fi = -1, fd = Infinity;
+  faces.forEach((f, i) => { const n = S(f[1]); const d = Math.hypot(n[0] - nose[0], n[1] - nose[1]); if (d < fd) { fd = d; fi = i; } });
+  if (fi >= 0 && fd < t.sw * 1.2) {
+    const f = faces[fi]; kid.faceOK = true;
+    const up = S(f[13]), lo = S(f[14]); kid.mouth = [(up[0] + lo[0]) / 2, (up[1] + lo[1]) / 2];
+    kid.forehead = S(f[10]);
+    const nT = S(f[1]), cL = S(f[234]), cR = S(f[454]);
+    const half = Math.max(10, Math.abs(cR[0] - cL[0]) / 2), mid = (cL[0] + cR[0]) / 2;
+    kid.yaw = lerp(kid.yaw, (nT[0] - mid) / half, .4);
+    kid.earL = cL; kid.earR = cR;
+    const bs = blend[fi]?.categories || [];
+    const jaw = bs.find(c => c.categoryName === "jawOpen"); kid.jaw = lerp(kid.jaw, jaw ? jaw.score : 0, .5);
+  } else { kid.mouth = [nose[0], nose[1] + t.sw * .25]; kid.forehead = [nose[0], nose[1] - t.sw * .45]; kid.jaw = lerp(kid.jaw, 0, .3); }
+}
+function condMet(c) {
+  const still = kid.motion < STILL_THR;
+  switch (c) {
+    case "mouth": return kid.faceOK && kid.jaw > JAW_OPEN_THR;
+    case "still": return kid.ok && still;
+    case "ear":   return kid.faceOK && Math.abs(kid.yaw) > YAW_THR && kid.motion < STILL_THR * 1.6;
+    case "front": return kid.faceOK && Math.abs(kid.yaw) < .15 && still;
+    case "arm":   return kid.ok && !!kid.arm && kid.motion < STILL_THR * 1.4;
+  }
+  return false;
+}
+function targetPoint(t) {
+  if (!kid.ok) return [W / 2, H / 2];
+  if (t === "mouth") return kid.mouth;
+  if (t === "chest") return kid.chest;
+  if (t === "forehead") return kid.forehead;
+  if (t === "ear") { const side = kid.yaw > 0 ? kid.earL : kid.earR; return side || kid.forehead; }
+  if (t === "arm") return kid.arm ? kid.arm.mid : [kid.chest[0] + kid.sw * 1.1, kid.chest[1]];
+  return kid.chest;
+}
+
+/* =========================================================
+   체험 진행
+   ========================================================= */
+const session = { id:"", start:0, records:[] };
+const run = { key:null, phase:"", t0:0, prog:0, toolPos:null, breaks:0, wasMet:false, helped:false, offered:false, lastBeat:0, poke:false, bandage:null, medalT:0 };
+function docAnchor() { return [W * .15, H * .62]; }
+function startStation(key) {
+  const st = STATIONS[key]; hidePanel(); setHint("");
+  Object.assign(run, { key, phase:"intro", t0:performance.now(), prog:0, toolPos:[...docAnchor()], breaks:0, wasMet:false, helped:false, offered:false, poke:false, bandage:null });
+  $("stopBtn").style.display = "block";
+  play("Wave"); speak(st.intro);
+}
+function finish(result) {
+  const st = STATIONS[run.key], now = performance.now();
+  session.records.push({ session_id:session.id, station:run.key, station_name:st.name, result, phase_reached:run.phase,
+    total_ms:Math.round(now - run.t0), action_progress_pct:Math.round(run.prog / st.hold * 100), breaks:run.breaks,
+    caregiver_help:run.helped ? 1 : 0, timestamp:new Date().toISOString() });
+  $("stopBtn").style.display = "none"; setHint("");
+  const medals = loadMedals();
+  if (result === "success") { medals[run.key] = (medals[run.key] || 0) + 1; saveMedals(medals); }
+  run.phase = "result";
+  const msg = result === "success" ? st.done : "여기까지 온 것도 정말 용감했어! 다음에 또 해보자.";
+  speak(msg); play(result === "success" ? "ThumbsUp" : "Yes");
+  if (result === "success") { tone([659, 880, 1046], .12, .2); burst(targetPoint(st.target), 40); run.medalT = now; }
+  setTimeout(() => showResult(result), result === "success" ? 2600 : 1400);
+}
+function showResult(result) {
+  const st = STATIONS[run.key];
+  showPanel(`<div class="card">
+    <div class="big">${result === "success" ? "🏅" : "🌱"}</div>
+    <h1>${result === "success" ? "용감 메달을 받았어요!" : "오늘도 한 걸음!"}</h1>
+    <p>${st.icon} ${st.name}</p>
+    <div class="tip"><b>👩‍⚕️ 보호자 팁 · 집에서 이어서 해보기</b><br>${st.tip}</div>
+    <button class="btn" id="again">한 번 더</button>
+    <button class="btn secondary" id="toMenu">다른 진료 고르기</button>
+  </div>`);
+  $("again").onclick = () => startStation(run.key);
+  $("toMenu").onclick = showMenu;
+}
+$("stopBtn").onclick = () => { if (run.key && run.phase !== "result") finish("stopped"); };
+
+function update(now, dt) {
+  if (!run.key || run.phase === "result") return;
+  const st = STATIONS[run.key], el = now - run.t0, tgt = targetPoint(st.target);
+  if (run.phase === "intro") {
+    const a = docAnchor(); run.toolPos = [a[0] + W * .08, a[1] - H * .12 + Math.sin(now / 400) * 10];
+    if (el > INTRO_MS) { run.phase = "approach"; run.t0 = now; speak("이제 살살 다가갈게~", "살살 다가갈게~ 🐢"); }
+    return;
+  }
+  if (run.phase === "approach") {
+    // 아이가 많이 움직이면 도구가 기다려 줌 (서두르지 않기)
+    const k = kid.ok && kid.motion < STILL_THR * 3 ? .045 : 0;
+    run.toolPos = [lerp(run.toolPos[0], tgt[0], k), lerp(run.toolPos[1], tgt[1], k)];
+    const d = Math.hypot(run.toolPos[0] - tgt[0], run.toolPos[1] - tgt[1]);
+    if (d < kid.sw * .25 && el > APPROACH_MS * .6) { run.phase = "action"; run.t0 = now; speak(st.act); }
+    return;
+  }
+  if (run.phase === "action") {
+    run.toolPos = [lerp(run.toolPos[0], tgt[0], .3), lerp(run.toolPos[1], tgt[1], .3)];
+    const met = condMet(st.cond);
+    if (met) run.prog += dt; else { run.prog = Math.max(0, run.prog - dt * .6); if (run.wasMet) run.breaks++; }
+    run.wasMet = met;
+    if (st.tool === "steth" && met && now - run.lastBeat > 850) { heartbeat(); run.lastBeat = now; }
+    if (st.tool === "syringe" && !run.poke && run.prog > st.hold * .7) { run.poke = true; tone([1400], 0, .12, "triangle", .08); floatTxt(tgt, "따끔!"); }
+    if (!run.helped && el > HELP_MS && run.prog < st.hold * .5) { run.helped = true; setHint("보호자님: 아이를 꼭 안아주거나 손을 잡고 함께 해주세요. 쉬고 싶어 하면 '그만할래요'를 눌러도 괜찮아요."); speak("엄마 아빠랑 같이 해 볼까?"); }
+    if (!run.offered && el > OFFER_STOP_MS) { run.offered = true; speak("힘들면 쉬어도 괜찮아. 여기까지 정말 용감했어!"); }
+    if (run.prog >= st.hold) { if (st.tool === "syringe" && kid.arm) run.bandage = { arm:true }; finish("success"); }
+  }
+}
+
+/* =========================================================
+   그리기: 진료 도구 (2D)
+   ========================================================= */
+function rr(c, x, y, w, h, r) { c.beginPath(); c.roundRect ? c.roundRect(x, y, w, h, r) : c.rect(x, y, w, h); }
+function drawStick(c, x, y, s, now) {
+  c.save(); c.translate(x + s * .9, y + s * .1); c.rotate(-.25);
+  rr(c, -s * 1.4, -s * .13, s * 1.6, s * .26, s * .13); c.fillStyle = "#e8c48f"; c.fill(); c.strokeStyle = "#b38a55"; c.lineWidth = 3; c.stroke();
+  c.restore();
+  // 작은 손전등 빛
+  const g = c.createRadialGradient(x, y, 2, x, y, s * 1.2); g.addColorStop(0, "rgba(255,250,200,.55)"); g.addColorStop(1, "rgba(255,250,200,0)");
+  c.fillStyle = g; c.beginPath(); c.arc(x, y, s * 1.2, 0, 7); c.fill();
+}
+function drawSteth(c, x, y, s, now) {
+  c.strokeStyle = "#5b6b7a"; c.lineWidth = s * .12; c.lineCap = "round";
+  c.beginPath(); c.moveTo(x, y); c.bezierCurveTo(x - s * .4, y - s * 1.2, x - s * 1.2, y - s * 1.6, x - s * .8, y - s * 2.4); c.stroke();
+  c.beginPath(); c.moveTo(x - s * .8, y - s * 2.4); c.lineTo(x - s * 1.3, y - s * 2.9); c.moveTo(x - s * .8, y - s * 2.4); c.lineTo(x - s * .3, y - s * 2.9); c.stroke();
+  const g = c.createRadialGradient(x - s * .15, y - s * .15, s * .05, x, y, s * .5); g.addColorStop(0, "#ffffff"); g.addColorStop(1, "#9fb2c2");
+  c.beginPath(); c.arc(x, y, s * .5, 0, 7); c.fillStyle = g; c.fill(); c.lineWidth = 4; c.strokeStyle = "#6f8293"; c.stroke();
+  if (run.phase === "action" && condMet("still")) { // 콩닥 하트
+    const k = 1 + .25 * Math.max(0, Math.sin(now / 135));
+    c.save(); c.translate(x + s * 1.1, y - s * .8); c.scale(k, k); heart(c, 0, 0, s * .45, "#ff5c7a"); c.restore();
+  }
+}
+function heart(c, x, y, s, col) { c.beginPath(); c.moveTo(x, y + s * .85); c.bezierCurveTo(x - s * 1.35, y - s * .1, x - s * .6, y - s * 1.1, x, y - s * .45);
+  c.bezierCurveTo(x + s * .6, y - s * 1.1, x + s * 1.35, y - s * .1, x, y + s * .85); c.fillStyle = col; c.fill(); }
+function drawOto(c, x, y, s, now) {
+  const dir = kid.yaw > 0 ? -1 : 1;
+  c.save(); c.translate(x + dir * s * .7, y); c.scale(dir, 1);
+  rr(c, s * .2, -s * .18, s * 1.3, s * .36, s * .15); c.fillStyle = "#3b4a58"; c.fill();
+  c.beginPath(); c.moveTo(s * .2, -s * .28); c.lineTo(-s * .5, -s * .08); c.lineTo(-s * .5, s * .08); c.lineTo(s * .2, s * .28); c.closePath(); c.fillStyle = "#8aa0b3"; c.fill();
+  c.restore();
+  const g = c.createRadialGradient(x, y, 2, x, y, s * .9); g.addColorStop(0, "rgba(255,250,200,.7)"); g.addColorStop(1, "rgba(255,250,200,0)");
+  c.fillStyle = g; c.beginPath(); c.arc(x, y, s * .9, 0, 7); c.fill();
+}
+function drawThermo(c, x, y, s, now) {
+  c.save(); c.translate(x + s * 1.0, y - s * .1);
+  rr(c, -s * .2, -s * .4, s * 1.4, s * .8, s * .3); c.fillStyle = "#ffffff"; c.fill(); c.lineWidth = 4; c.strokeStyle = "#7fb3d5"; c.stroke();
+  rr(c, s * .5, s * .2, s * .38, s * .9, s * .15); c.fillStyle = "#7fb3d5"; c.fill();
+  rr(c, s * .05, -s * .26, s * .9, s * .5, s * .1); c.fillStyle = "#123"; c.fill();
+  const st = STATIONS.temp, p = run.key === "temp" && run.phase === "action" ? Math.min(1, run.prog / st.hold) : 0;
+  c.fillStyle = "#6cff9e"; c.font = `800 ${s * .34}px system-ui`; c.textAlign = "center"; c.textBaseline = "middle";
+  c.fillText(p > .95 ? "36.5" : p > 0 ? (34 + p * 2.5).toFixed(1) : "--.-", s * .5, 0);
+  c.restore();
+}
+function drawCuff(c, x, y, s, now) {
+  const a = kid.arm, ang = a ? a.ang : 0, len = a ? Math.hypot(a.e[0] - a.s[0], a.e[1] - a.s[1]) * .55 : s * 1.4;
+  const st = STATIONS[run.key], p = run.phase === "action" ? Math.min(1, run.prog / st.hold) : 0;
+  const squeeze = 1 + .25 * Math.sin(Math.min(1, p * 1.1) * Math.PI);
+  c.save(); c.translate(x, y); c.rotate(ang);
+  rr(c, -len / 2, -s * .45 * squeeze, len, s * .9 * squeeze, s * .2); c.fillStyle = "#4f7fd9"; c.fill(); c.strokeStyle = "#2e5bb0"; c.lineWidth = 4; c.stroke();
+  c.fillStyle = "rgba(255,255,255,.5)"; c.fillRect(-len / 2 + 8, -s * .1, len - 16, s * .12);
+  c.restore();
+  // 펌프 공
+  c.strokeStyle = "#333"; c.lineWidth = 3; c.beginPath(); c.moveTo(x, y + s * .5); c.quadraticCurveTo(x + s * .3, y + s * 1.4, x + s * .1, y + s * 1.9); c.stroke();
+  c.beginPath(); c.ellipse(x + s * .1, y + s * 2.1, s * .28 * (1 + .15 * Math.sin(now / 150) * (p > 0 && p < 1 ? 1 : 0)), s * .38, 0, 0, 7); c.fillStyle = "#2b2b2b"; c.fill();
+}
+function drawSyringe(c, x, y, s, now) {
+  c.save(); c.translate(x + s * 1.2, y - s * .6); c.rotate(-.6);
+  rr(c, -s * .9, -s * .22, s * 1.6, s * .44, s * .12); c.fillStyle = "rgba(220,240,255,.95)"; c.fill(); c.strokeStyle = "#7aa6c9"; c.lineWidth = 3; c.stroke();
+  rr(c, -s * .7, -s * .14, s * .9, s * .28, s * .08); c.fillStyle = "#ffb3c7"; c.fill();
+  c.fillStyle = "#7aa6c9"; c.fillRect(s * .7, -s * .06, s * .18, s * .12);
+  c.strokeStyle = "#9aaab6"; c.lineWidth = 2.5; c.beginPath(); c.moveTo(s * .88, 0); c.lineTo(s * 1.15, 0); c.stroke();
+  rr(c, -s * 1.15, -s * .3, s * .25, s * .6, s * .08); c.fillStyle = "#7aa6c9"; c.fill();
+  heart(c, -s * .25, 0, s * .12, "#ff5c7a");
+  c.restore();
+}
+function drawBandage(c, x, y, s, ang) {
+  c.save(); c.translate(x, y); c.rotate(ang + .4);
+  rr(c, -s * .8, -s * .26, s * 1.6, s * .52, s * .26); c.fillStyle = "#ffd6a8"; c.fill(); c.strokeStyle = "#e0a96d"; c.lineWidth = 3; c.stroke();
+  rr(c, -s * .3, -s * .2, s * .6, s * .4, s * .1); c.fillStyle = "#fff1de"; c.fill();
+  c.font = `${s * .35}px system-ui`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText("⭐", 0, 0);
+  c.restore();
+}
+const TOOL_DRAW = { stick:drawStick, steth:drawSteth, oto:drawOto, thermo:drawThermo, cuff:drawCuff, syringe:drawSyringe };
+
+/* 파티클 */
+const parts = [];
+function burst(p, n) { for (let i = 0; i < n; i++) { const a = Math.random() * 7, sp = 3 + Math.random() * 6;
+  parts.push({ x:p[0], y:p[1], vx:Math.cos(a) * sp, vy:Math.sin(a) * sp - 3, life:1400, max:1400, r:6 + Math.random() * 8, col:`hsl(${Math.random() * 360},90%,62%)`, star:Math.random() < .4 }); } }
+function floatTxt(p, t) { parts.push({ x:p[0], y:p[1] - 40, vx:0, vy:-1.2, life:1200, max:1200, r:U * .05, col:"#ff5c7a", text:t }); }
+function drawParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) { const p = parts[i]; p.life -= dt; if (p.life <= 0) { parts.splice(i, 1); continue; }
+    const f = dt / 16; p.x += p.vx * f; p.y += p.vy * f; if (!p.text) p.vy += .25 * f;
+    fctx.globalAlpha = Math.min(1, p.life / p.max * 1.5);
+    if (p.text) { fctx.font = `900 ${p.r}px system-ui, "Noto Sans KR"`; fctx.textAlign = "center"; fctx.lineWidth = p.r * .18; fctx.strokeStyle = "#fff"; fctx.strokeText(p.text, p.x, p.y); fctx.fillStyle = p.col; fctx.fillText(p.text, p.x, p.y); }
+    else if (p.star) { fctx.font = `${p.r * 2}px system-ui`; fctx.fillText("⭐", p.x, p.y); }
+    else { fctx.fillStyle = p.col; fctx.fillRect(p.x, p.y, p.r, p.r * .6); }
+    fctx.globalAlpha = 1; }
+}
+
+/* 가만히 타이머 (남은 시간이 눈에 보이게) */
+function drawTimer(p, frac, label) {
+  const r = Math.max(40, kid.sw * .45), x = clamp(p[0] + kid.sw * 1.1, r + 10, W - r - 10), y = clamp(p[1] - kid.sw * .4, r + 80, H - r - 10);
+  fctx.beginPath(); fctx.arc(x, y, r, 0, 7); fctx.fillStyle = "rgba(255,255,255,.92)"; fctx.fill();
+  fctx.beginPath(); fctx.arc(x, y, r * .82, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac); fctx.strokeStyle = "#ffb703"; fctx.lineWidth = r * .22; fctx.lineCap = "round"; fctx.stroke(); fctx.lineCap = "butt";
+  fctx.fillStyle = "#1d2b36"; fctx.font = `900 ${r * .7}px system-ui`; fctx.textAlign = "center"; fctx.textBaseline = "middle"; fctx.fillText(label, x, y + 2);
+}
+
+function render(now, dt) {
+  // 카메라 (거울)
+  if (video.videoWidth) {
+    cctx.save(); cctx.translate(view.ox + video.videoWidth * view.s, view.oy); cctx.scale(-view.s, view.s); cctx.drawImage(video, 0, 0); cctx.restore();
+    const g = cctx.createRadialGradient(W / 2, H / 2, U * .4, W / 2, H / 2, Math.hypot(W, H) * .6);
+    g.addColorStop(0, "rgba(0,0,0,0)"); g.addColorStop(1, "rgba(30,90,140,.35)"); cctx.fillStyle = g; cctx.fillRect(0, 0, W, H);
+  } else { cctx.fillStyle = "#dff3ff"; cctx.fillRect(0, 0, W, H); }
+  fctx.clearRect(0, 0, W, H);
+  if (run.key && run.phase !== "result") {
+    const st = STATIONS[run.key], s = Math.max(U * .06, kid.sw * .42);
+    if (run.toolPos) TOOL_DRAW[st.tool](fctx, run.toolPos[0], run.toolPos[1], s, now);
+    if (run.phase === "action") {
+      const frac = Math.min(1, run.prog / st.hold), left = Math.max(0, Math.ceil((st.hold - run.prog) / 1000));
+      drawTimer(targetPoint(st.target), frac, left > 0 ? String(left) : "✓");
+    }
+    if (!kid.ok) {
+      fctx.font = `900 ${Math.min(44, W / 22)}px system-ui, "Noto Sans KR"`; fctx.textAlign = "center"; fctx.textBaseline = "middle";
+      const t = "화면 앞에 서 볼까? 🙂", tw = fctx.measureText(t).width; rr(fctx, W / 2 - tw / 2 - 24, H * .42 - 34, tw + 48, 68, 34); fctx.fillStyle = "rgba(255,255,255,.92)"; fctx.fill();
+      fctx.fillStyle = "#1d2b36"; fctx.fillText(t, W / 2, H * .42);
+    }
+  }
+  if (run.bandage && kid.arm) drawBandage(fctx, kid.arm.mid[0], kid.arm.mid[1], Math.max(30, kid.sw * .35), kid.arm.ang);
+  drawParts(dt);
+}
+
+/* =========================================================
+   메뉴
+   ========================================================= */
+function showMenu() {
+  run.key = null; run.phase = ""; bubble.textContent = ""; setHint(""); $("stopBtn").style.display = "none";
+  const m = loadMedals(), total = ORDER.filter(k => m[k]).length;
+  showPanel(`<div class="wrap">
+    <h1>🏥 용감한 병원 놀이</h1>
+    <div class="sub">오늘은 어떤 진료를 연습해 볼까요? · 용감 메달 <b>${total}/6</b></div>
+    <div class="grid">${ORDER.map(k => `<button class="st" data-k="${k}"><span class="md">${m[k] ? "🏅" : ""}</span><span class="ic">${STATIONS[k].icon}</span><span class="nm">${STATIONS[k].name}</span></button>`).join("")}</div>
+    <div style="margin-top:18px">
+      <button class="btn secondary" id="csv">기록 내려받기 (CSV)</button>
+    </div>
+    <p class="small" style="margin-top:10px">아이가 잘못 잡히면 화면에서 아이를 눌러 주세요 · 카메라 영상은 기기 안에서만 처리되고 저장되지 않아요</p>
+  </div>`);
+  panelInner.querySelectorAll(".st").forEach(b => b.onclick = () => startStation(b.dataset.k));
+  $("csv").onclick = () => downloadCSV(session.records);
+  speak("오늘은 어떤 진료를 연습해 볼까?", "");
+  play("Wave");
+}
+function downloadCSV(rows) {
+  if (!rows.length) { alertBubble("아직 기록이 없어요"); return; }
+  const cols = Object.keys(rows[0]), esc = v => `"${String(v).replace(/"/g, '""')}"`;
+  const csv = "﻿" + [cols.join(","), ...rows.map(r => cols.map(c => esc(r[c] ?? "")).join(","))].join("\n");
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type:"text/csv;charset=utf-8" }));
+  a.download = `brave_${session.id}.csv`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function alertBubble(t) { bubble.textContent = t; setTimeout(() => { if (bubble.textContent === t) bubble.textContent = ""; }, 2000); }
+
+/* =========================================================
+   루프 / 시작
+   ========================================================= */
+let debugOn = false, lastF = performance.now();
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const now = performance.now(), dt = Math.min(60, now - lastF); lastF = now;
+  if (poseLM && video.readyState >= 2 && video.currentTime !== lastVT) {
+    lastVT = video.currentTime;
+    try {
+      if (flip++ % 2 === 0 || !faceLM) poses = poseLM.detectForVideo(video, now).landmarks || [];
+      else { const r = faceLM.detectForVideo(video, now); faces = r.faceLandmarks || []; blend = r.faceBlendshapes || []; }
+    } catch (e) {}
+    analyze(); frames++;
+  }
+  if (now - fpsT > 1000) { fps = frames * 1000 / (now - fpsT); frames = 0; fpsT = now; }
+  update(now, dt);
+  render(now, dt);
+  if (mixer) mixer.update(Math.min(.05, clock.getDelta()));
+  renderer.render(scene, cam3);
+  if (debugOn) $("debug").textContent = `${fps.toFixed(0)}fps ${delegateUsed} · 사람 ${poses.length} 얼굴 ${faces.length} · 움직임 ${kid.motion.toFixed(3)} · 입 ${kid.jaw.toFixed(2)} · 고개 ${kid.yaw.toFixed(2)} · 팔 ${kid.arm ? "O" : "—"}`;
+}
+$("btnDebug").onclick = () => { debugOn = !debugOn; $("debug").style.display = debugOn ? "block" : "none"; };
+$("btnFull").onclick = () => { try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch (e) {} };
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio:false, video:{ facingMode:"user", width:{ ideal:1280 }, height:{ ideal:720 } } });
+  video.srcObject = stream; await video.play();
+  await new Promise(r => (video.videoWidth ? r() : video.addEventListener("loadedmetadata", r, { once:true })));
+  resize();
+}
+async function loadModels() {
+  const fs = await FilesetResolver.forVisionTasks(WASM_URL);
+  const mk = async d => {
+    poseLM = await PoseLandmarker.createFromOptions(fs, { baseOptions:{ modelAssetPath:POSE_URL, delegate:d }, runningMode:"VIDEO", numPoses:2 });
+    try { faceLM = await FaceLandmarker.createFromOptions(fs, { baseOptions:{ modelAssetPath:FACE_URL, delegate:d }, runningMode:"VIDEO", numFaces:2, outputFaceBlendshapes:true }); } catch (e) { faceLM = null; }
+  };
+  try { await mk("GPU"); delegateUsed = "GPU"; } catch (e) { await mk("CPU"); delegateUsed = "CPU"; }
+}
+resize(); requestAnimationFrame(loop); loadRobot();
+showPanel(`<div class="card">
+  <div class="big">🏥🤖</div><h1>용감한 병원 놀이</h1>
+  <p>또또 선생님과 함께 병원 진료를 미리 연습해요.<br>태블릿을 가로로 세우고, 아이가 <b>1~1.5m</b> 앞에 서서 상반신이 보이게 해 주세요.</p>
+  <p class="small">아이가 무서워하면 언제든 <b>✋ 그만할래요</b>를 눌러 주세요. 억지로 하지 않는 게 가장 중요해요.<br>카메라 영상은 이 기기 안에서만 처리되고 저장·전송되지 않아요.</p>
+  <button class="btn" id="boot">시작하기</button>
+</div>`);
+$("boot").onclick = async () => {
+  initAudio(); try { await document.documentElement.requestFullscreen(); } catch (e) {}
+  try { await navigator.wakeLock?.request("screen"); } catch (e) {}
+  showPanel(`<div class="card"><h1>준비 중…</h1><p>카메라와 동작·얼굴 인식을 불러오고 있어요.<br>처음에는 20초 정도 걸릴 수 있어요.</p></div>`);
+  try { await startCamera(); await loadModels(); }
+  catch (e) { showPanel(`<div class="card"><h1>문제가 생겼어요</h1><p>${String(e.message || e)}</p><p class="small">카메라 권한과 인터넷 연결을 확인해 주세요.</p><button class="btn" onclick="location.reload()">다시 시도</button></div>`); return; }
+  session.id = new Date().toISOString().replace(/[:.]/g, "-"); session.start = Date.now();
+  showMenu();
+};
+window.__dbg = { run, kid, startStation, showMenu, STATIONS, set:(o) => Object.assign(kid, o) };
+</script>
+</body>
+</html>
